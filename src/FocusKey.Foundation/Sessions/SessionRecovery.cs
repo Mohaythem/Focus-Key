@@ -17,8 +17,8 @@ public sealed class SessionRecovery
     }
 
     /// <summary>
-    /// Finishes a leftover Running session on startup. If not due, its unknown termination time is
-    /// conservatively represented by StartedAt (zero credited duration), not by restart time.
+    /// Interrupts a leftover Running session at its last durable active leg, even if overdue.
+    /// Restart time cannot establish that the application ran during its absence.
     /// Call through a coordinator to run once before accepting normal session requests.
     /// </summary>
     public Task<SessionRecoveryResult> RecoverStartupAsync(CancellationToken cancellationToken = default) =>
@@ -50,10 +50,10 @@ public sealed class SessionRecovery
         // Running session recovery:
         active.Validate();
         DateTimeOffset now = _time.GetUtcNow().ToUniversalTime();
-        bool completed = now >= active.PlannedEndAt;
+        bool completed = !isStartup && now >= active.PlannedEndAt;
         DateTimeOffset endedAt = completed
             ? active.PlannedEndAt
-            : isStartup || now < active.StartedAt ? active.StartedAt : now;
+            : isStartup || now < active.ResumedAt ? active.ResumedAt : now;
         SessionRecord finished = active with
         {
             Status = completed ? SessionStatus.Completed : SessionStatus.Interrupted,

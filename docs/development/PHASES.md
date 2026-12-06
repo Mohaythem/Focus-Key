@@ -2,6 +2,9 @@
 
 This document contains the consolidated historical implementation records for all Focus Key development phases in chronological order.
 
+Latest phase: [Phase 24 — Session Reliability, Quick Timer Controls and Daily History](PHASE24_SESSION_RELIABILITY.md).
+Backend verification is recorded in [PROGRESS.md](PROGRESS.md); UI acceptance belongs to the user.
+
 ---
 
 ## Phase 0 — Native Foundation

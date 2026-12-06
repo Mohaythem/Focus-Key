@@ -229,7 +229,15 @@ public static class WebsiteHistoryCsv
         foreach (var record in records.OrderBy(r => r.Date).ThenBy(r => r.Project))
         {
             long minutes = record.TotalMinutes;
-            if (minutes <= 0) continue;
+            if (minutes <= 0)
+            {
+                // A sub-minute record must not silently vanish from the backup file: any
+                // non-zero duration exports as at least one whole minute (the canonical unit).
+                // Consequence: a sub-minute record re-imports as a full minute (e.g. 1s -> 60s)
+                // — accepted, since whole minutes are the canonical storage unit.
+                if (record.Duration <= TimeSpan.Zero) continue;
+                minutes = 1;
+            }
 
             string dateStr = record.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
             string projectStr = string.IsNullOrEmpty(record.Project) ? "\"\"" : $"\"{record.Project}\"";

@@ -19,6 +19,12 @@ public sealed class SqliteSessionRepository : ISessionRepository
         "SELECT id, type, status, started_at_utc, planned_duration_seconds, ended_at_utc, created_at_utc, resumed_at_utc, accumulated_active_seconds, paused_at_utc FROM sessions";
 
     private readonly SqliteConnectionFactory _connections;
+    private long _dataVersion;
+
+    /// <inheritdoc/>
+    public long DataVersion => Interlocked.Read(ref _dataVersion);
+
+    private void BumpDataVersion() => Interlocked.Increment(ref _dataVersion);
 
     public SqliteSessionRepository(SqliteConnectionFactory connections)
     {
@@ -65,6 +71,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         transaction.Commit();
+        BumpDataVersion();
     }
 
     public async Task<SessionRecord?> GetAsync(SessionId id, CancellationToken cancellationToken = default)
@@ -139,6 +146,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
 
         cancellationToken.ThrowIfCancellationRequested();
         transaction.Commit();
+        BumpDataVersion();
     }
 
     public async Task<bool> TryUpdateAsync(
@@ -192,6 +200,11 @@ public sealed class SqliteSessionRepository : ISessionRepository
         // durable transition into an apparent failure. Disposal rolls back any earlier failure.
         cancellationToken.ThrowIfCancellationRequested();
         transaction.Commit();
+        if (affected == 1)
+        {
+            BumpDataVersion();
+        }
+
         return affected == 1;
     }
 
@@ -207,7 +220,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
             await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? Map(reader)
+            ? TryMap(reader)
             : null;
     }
 
@@ -224,7 +237,7 @@ public sealed class SqliteSessionRepository : ISessionRepository
             await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? Map(reader)
+            ? TryMap(reader)
             : null;
     }
 
@@ -257,7 +270,57 @@ public sealed class SqliteSessionRepository : ISessionRepository
 
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            sessions.Add(Map(reader));
+                var mapped = TryMap(reader);
+                if (mapped is not null)
+                {
+                    sessions.Add(mapped);
+                }
+        }
+
+        return sessions.AsReadOnly();
+    }
+
+    /// <summary>
+    /// Reads terminal sessions whose end instant falls inside the inclusive range
+    /// [<paramref name="fromInclusive"/>, <paramref name="toInclusive"/>], regardless of when they
+    /// started. Used by daily projections so a session started days earlier still contributes its
+    /// credited time to the days it actually spanned; the inclusive end catches sessions that end
+    /// exactly at a day boundary and credit that boundary day.
+    /// </summary>
+    public async Task<IReadOnlyList<SessionRecord>> GetEndedBetweenAsync(
+        DateTimeOffset fromInclusive,
+        DateTimeOffset toInclusive,
+        CancellationToken cancellationToken = default)
+    {
+        if (toInclusive < fromInclusive)
+        {
+            throw new ArgumentException(
+                $"The range end {toInclusive:O} precedes the range start {fromInclusive:O}.",
+                nameof(toInclusive));
+        }
+
+        await using SqliteConnection connection =
+            await _connections.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText =
+            $"{SelectSessions} WHERE ended_at_utc IS NOT NULL AND ended_at_utc >= $from AND ended_at_utc <= $to " +
+            "ORDER BY started_at_utc ASC, id ASC;";
+        command.Parameters.AddWithValue("$from", UtcTimestamp.Format(fromInclusive));
+        command.Parameters.AddWithValue("$to", UtcTimestamp.Format(toInclusive));
+
+        var sessions = new List<SessionRecord>();
+
+        await using SqliteDataReader reader =
+            await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+                var mapped = TryMap(reader);
+                if (mapped is not null)
+                {
+                    sessions.Add(mapped);
+                }
         }
 
         return sessions.AsReadOnly();
@@ -312,6 +375,23 @@ public sealed class SqliteSessionRepository : ISessionRepository
         command.Parameters.AddWithValue(
             "$accumulatedSeconds", session.AccumulatedActiveDuration.Ticks / TimeSpan.TicksPerSecond);
         command.Parameters.AddWithValue("$pausedAt", pausedAt);
+    }
+
+    /// <summary>
+    /// Reads one row for a listing query. A row that survived SQLite's CHECK constraints but still
+    /// fails application parsing (e.g. timestamp text with impossible fields) is skipped instead of
+    /// failing the whole page; single-record reads and all writes stay strict.
+    /// </summary>
+    private static SessionRecord? TryMap(SqliteDataReader reader)
+    {
+        try
+        {
+            return Map(reader);
+        }
+        catch (Exception exception) when (exception is FormatException or ArgumentException or OverflowException or InvalidCastException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

@@ -499,6 +499,9 @@ public sealed class UiScaleSettingsSyncEmpiricalTests
         public Task<ApplicationSettings> LoadAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(Current);
 
+        public Task<SettingsLoadOutcome> LoadWithRecoveryAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new SettingsLoadOutcome(Current, Array.Empty<string>(), null));
+
         public Task SaveAsync(ApplicationSettings settings, CancellationToken cancellationToken = default)
         {
             settings.Validate();
@@ -514,6 +517,9 @@ public sealed class UiScaleSettingsSyncEmpiricalTests
 
         public Task<ApplicationSettings> LoadAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(Current);
+
+        public Task<SettingsLoadOutcome> LoadWithRecoveryAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new SettingsLoadOutcome(Current, Array.Empty<string>(), null));
 
         public Task SaveAsync(ApplicationSettings settings, CancellationToken cancellationToken = default)
         {

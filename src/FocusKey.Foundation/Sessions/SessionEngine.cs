@@ -7,7 +7,8 @@ namespace FocusKey.Foundation.Sessions;
 /// <remarks>
 /// <para>
 /// Time is never counted down. A running session carries a start instant and a planned duration, so
-/// remaining and elapsed time are always recomputed from the clock. Nothing derived is stored.
+/// remaining and elapsed time are recomputed from the clock. Checkpoints seal observed whole
+/// seconds into accumulated active legs, without moving the planned end.
 /// </para>
 /// <para>
 /// The database is the only source of truth. The engine holds no mutable copy of the active
@@ -60,6 +61,17 @@ public sealed class SessionEngine
     public async Task<SessionRecord> StartAsync(
         SessionType type,
         CancellationToken cancellationToken = default)
+        => await StartCoreAsync(type, null, cancellationToken).ConfigureAwait(false);
+
+    public Task<SessionRecord> StartAsync(SessionType type, TimeSpan duration,
+        CancellationToken cancellationToken = default)
+    {
+        SessionDurationAdjustment.Validate(duration);
+        return StartCoreAsync(type, duration, cancellationToken);
+    }
+
+    private async Task<SessionRecord> StartCoreAsync(SessionType type, TimeSpan? requestedDuration,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (type is not (SessionType.Work or SessionType.Break))
@@ -78,7 +90,7 @@ public sealed class SessionEngine
 
             SessionDurations durations = await _durationProvider.GetDurationsAsync(cancellationToken)
                 .ConfigureAwait(false);
-            TimeSpan duration = durations.For(type);
+            TimeSpan duration = requestedDuration ?? durations.For(type);
             DateTimeOffset now = _time.GetUtcNow();
 
             var session = new SessionRecord
@@ -119,6 +131,61 @@ public sealed class SessionEngine
             .ConfigureAwait(false);
 
         return active is null ? null : SessionSnapshot.For(active, _time.GetUtcNow());
+    }
+
+    /// <summary>Rolls whole observed seconds into a durable active leg without moving the deadline.</summary>
+    public async Task<bool> CheckpointAsync(CancellationToken cancellationToken = default)
+    {
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var active = await _sessions.GetActiveAsync(cancellationToken).ConfigureAwait(false);
+            if (active is not { Status: SessionStatus.Running }) return false;
+            var now = _time.GetUtcNow();
+            // Due sessions must pass through the normal completion/notification path.
+            if (now >= active.PlannedEndAt) return false;
+            long seconds = (now - active.ResumedAt).Ticks / TimeSpan.TicksPerSecond;
+            if (seconds <= 0) return false;
+            var checkpoint = CheckpointAt(active, now);
+            return await _sessions.TryUpdateAsync(active, checkpoint, cancellationToken).ConfigureAwait(false);
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    /// <summary>Adjusts only the observed active identity. A rejected target does not complete it.</summary>
+    public async Task<bool> AdjustDurationAsync(SessionId expectedId, int direction,
+        CancellationToken cancellationToken = default)
+    {
+        SessionDurationAdjustment.ValidateDirection(direction);
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var active = await _sessions.GetActiveAsync(cancellationToken).ConfigureAwait(false);
+            if (active is null || active.Id != expectedId) return false;
+            var snapshot = SessionSnapshot.For(active, _time.GetUtcNow());
+            var target = active.PlannedDuration + SessionDurationAdjustment.Step * direction;
+            if (!SessionDurationAdjustment.IsValid(target) || target <= snapshot.Elapsed ||
+                (!snapshot.IsPaused && snapshot.HasReachedPlannedEnd)) return false;
+            // Adjustment re-arms the scheduler. Persist observed progress in the same transaction
+            // so repeated clicks cannot postpone checkpoints indefinitely.
+            var adjusted = CheckpointAt(active, snapshot.ObservedAt) with { PlannedDuration = target };
+            return await _sessions.TryUpdateAsync(active, adjusted, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    private static SessionRecord CheckpointAt(SessionRecord active, DateTimeOffset observedAt)
+    {
+        if (active.Status != SessionStatus.Running) return active;
+        long seconds = (observedAt - active.ResumedAt).Ticks / TimeSpan.TicksPerSecond;
+        if (seconds <= 0) return active;
+        var leg = TimeSpan.FromSeconds(seconds);
+        return active with
+        {
+            AccumulatedActiveDuration = active.AccumulatedActiveDuration + leg,
+            ResumedAt = active.ResumedAt + leg,
+        };
     }
 
     public Task<SessionOutcome> PauseAsync(CancellationToken cancellationToken = default) =>

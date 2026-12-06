@@ -13,7 +13,7 @@ That's the main workflow. The rest of the app is there when you want to look bac
 ## Features
 
 - Quick Overlay — start a session without leaving what you're doing.
-- Work and Break — start, pause, continue, or stop a session at any time.
+- Work and Break — start, pause, continue, or stop a session at any time. Progress is saved every 30 seconds, so a crash or kill within the first 30 seconds of a session records no time.
 - Today — see the current session and today's focus activity.
 - Reports — review your focus across Week, Month, and Year.
 - System tray — Focus Key stays available without keeping a window open.

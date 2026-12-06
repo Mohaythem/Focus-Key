@@ -238,7 +238,24 @@ internal sealed class ReportsView : UserControl, IDisposable
     private void UpdateNavigationState()
     {
         if (_nextButton is null) return;
-        bool isNextDisabled = _reports.Period == ReportPeriod.Yearly && _reports.Date.Year >= _reports.CurrentDate().Year;
+        // Fix #10: the next button is disabled whenever the next period starts after today (an
+        // all-future period) — for every period, mirroring the controller's MoveAsync guard.
+        bool isNextDisabled;
+        try
+        {
+            DateOnly next = _reports.Period switch
+            {
+                ReportPeriod.Monthly => _reports.Date.AddMonths(1),
+                ReportPeriod.Yearly => _reports.Date.AddYears(1),
+                _ => _reports.Date.AddDays(7)
+            };
+            isNextDisabled = ReportRange.For(_reports.Period, next).Start > _reports.CurrentDate();
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            isNextDisabled = true;
+        }
+
         _nextButton.IsEnabled = !isNextDisabled;
         _nextButton.Opacity = isNextDisabled ? 0.4 : 1.0;
     }

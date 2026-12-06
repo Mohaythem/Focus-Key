@@ -65,4 +65,26 @@ public interface ISessionRepository
         DateTimeOffset fromInclusive,
         DateTimeOffset toExclusive,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads terminal sessions that ended within an inclusive range:
+    /// <c>fromInclusive &lt;= EndedAt &lt;= toInclusive</c>, regardless of when they started.
+    /// Ordered by start time, then by id so equal timestamps still produce a stable order.
+    /// Daily projections use this so a long session started days earlier still contributes its
+    /// credited time to the later days it spanned; the inclusive end catches sessions that end
+    /// exactly at a day boundary and credit that boundary day.
+    /// Returns records only — no totals, rates, or groupings.
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="toInclusive"/> precedes <paramref name="fromInclusive"/>.</exception>
+    Task<IReadOnlyList<SessionRecord>> GetEndedBetweenAsync(
+        DateTimeOffset fromInclusive,
+        DateTimeOffset toInclusive,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Monotonic version of the stored session data: incremented on every successful write, so
+    /// read-heavy consumers (report projections) can cache expensive whole-table computations and
+    /// invalidate them the moment any write commits. Zero until the first write.
+    /// </summary>
+    long DataVersion { get; }
 }

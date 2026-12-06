@@ -171,6 +171,14 @@ public sealed class SettingsPageControllerTests
     public void DurationInputPreservesSeconds() =>
         Assert.Equal(TimeSpan.FromSeconds(2525), SettingsPageController.Duration("42", "5"));
 
+    [Fact]
+    public void DurationInput_AcceptsTheTwentyFourHourCap() =>
+        Assert.Equal(TimeSpan.FromHours(24), SettingsPageController.Duration("1440", "0"));
+
+    [Fact]
+    public void DurationInput_RejectsAnythingAboveTwentyFourHours() =>
+        Assert.Throws<ArgumentException>(() => SettingsPageController.Duration("1441", "0"));
+
     [Theory]
     [InlineData("30", "30")]
     [InlineData("٣٠", "30")]
@@ -462,6 +470,8 @@ public sealed class SettingsPageControllerTests
         public TaskCompletionSource? Pending;
         public Task<ApplicationSettings> LoadAsync(CancellationToken cancellationToken = default) =>
             FailLoad ? Task.FromException<ApplicationSettings>(new IOException()) : Task.FromResult(Value);
+        public async Task<SettingsLoadOutcome> LoadWithRecoveryAsync(CancellationToken cancellationToken = default) =>
+            new(await LoadAsync(cancellationToken), Array.Empty<string>(), null);
         public async Task SaveAsync(ApplicationSettings settings, CancellationToken cancellationToken = default)
         {
             Saves++;

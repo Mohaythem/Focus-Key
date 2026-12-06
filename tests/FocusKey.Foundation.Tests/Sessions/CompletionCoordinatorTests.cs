@@ -17,7 +17,11 @@ public sealed class CompletionCoordinatorTests
         using var coordinator = new CompletionCoordinator(sessions, s => { notified.TrySetResult(s); return Task.CompletedTask; }, _ => { }, clock);
 
         SessionRecord started = await coordinator.StartAsync(type);
-        Assert.Equal(started.PlannedEndAt - clock.GetUtcNow(), clock.Timer.LastDueTime);
+        Assert.Equal(CompletionCoordinator.CheckpointInterval, clock.Timer.LastDueTime);
+        // The machine stays awake: a checkpoint right before the due evaluation keeps the leg
+        // fresh for the sleep-staleness guard.
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt);
         await coordinator.EvaluateAsync();
 
@@ -38,6 +42,8 @@ public sealed class CompletionCoordinatorTests
         using var coordinator = NewCoordinator(sessions, clock, out var notifications, out _);
         SessionRecord started = await coordinator.StartAsync(SessionType.Work);
         Assert.Equal(Timeout.InfiniteTimeSpan, clock.Timer.LastPeriod);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt);
         await coordinator.EvaluateAsync();
         await coordinator.EvaluateAsync();
@@ -56,6 +62,8 @@ public sealed class CompletionCoordinatorTests
         await sessions.InitializeAsync();
         using var coordinator = NewCoordinator(sessions, clock, out var notifications, out _);
         SessionRecord started = await coordinator.StartAsync(SessionType.Work);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt);
         await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => coordinator.EvaluateAsync()));
         await coordinator.EvaluateAsync();
@@ -89,6 +97,8 @@ public sealed class CompletionCoordinatorTests
         var calls = 0;
         using var coordinator = new CompletionCoordinator(sessions, _ => { calls++; throw new InvalidOperationException("notify"); }, reports.Add, clock);
         SessionRecord started = await coordinator.StartAsync(SessionType.Work);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt);
         await coordinator.EvaluateAsync();
         await coordinator.EvaluateAsync();
@@ -106,6 +116,8 @@ public sealed class CompletionCoordinatorTests
         await sessions.InitializeAsync();
         using var coordinator = NewCoordinator(sessions, clock, out var notifications, out var reports);
         SessionRecord started = await coordinator.StartAsync(SessionType.Work);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt);
         repo.FailReads = true;
         await coordinator.EvaluateAsync();
@@ -170,8 +182,12 @@ public sealed class CompletionCoordinatorTests
     }
 
     [Fact]
-    public async Task DelayedTimerCompletesWithPlannedTimestampWithoutAnyWindow()
+    public async Task DelayedTimerAfterSleep_InterruptsAtLastCheckpointWithoutCreditingSleep()
     {
+        // Repeal of "delayed timer completes with the planned timestamp": a timer that fires hours
+        // late means the machine slept through the planned end — the session is interrupted at its
+        // last durable checkpoint (here zero checkpoints, so zero credited time) and never
+        // notifies a completion.
         using var store = new SessionStore();
         var clock = new CompletionTestTimeProvider(TestSessions.Anchor);
         var sessions = new SessionCoordinator(store.Repository, clock);
@@ -181,8 +197,11 @@ public sealed class CompletionCoordinatorTests
         clock.Set(started.PlannedEndAt.AddHours(3));
         clock.Timer.Fire();
         await coordinator.EvaluateAsync(); // Drains the callback using the coordinator's gate.
-        Assert.Equal(started.PlannedEndAt, (await store.Repository.GetAsync(started.Id))!.EndedAt);
-        Assert.Equal(1, notifications.Count);
+        var row = (await store.Repository.GetAsync(started.Id))!;
+        Assert.Equal(SessionStatus.Interrupted, row.Status);
+        Assert.Equal(TimeSpan.Zero, row.EffectiveDuration);
+        Assert.Equal(started.ResumedAt, row.EndedAt);
+        Assert.Equal(0, notifications.Count);
         Assert.Empty(errors);
         Assert.Equal(Timeout.InfiniteTimeSpan, clock.Timer.LastDueTime);
     }
@@ -199,7 +218,7 @@ public sealed class CompletionCoordinatorTests
         clock.Set(started.StartedAt.AddMinutes(-20));
         clock.Timer.Fire();
         await coordinator.EvaluateAsync();
-        Assert.Equal(TimeSpan.FromMinutes(50), clock.Timer.LastDueTime);
+        Assert.Equal(CompletionCoordinator.CheckpointInterval, clock.Timer.LastDueTime);
         Assert.Equal(SessionStatus.Running, (await store.Repository.GetAsync(started.Id))!.Status);
         Assert.Equal(0, notifications.Count);
     }
@@ -240,6 +259,8 @@ public sealed class CompletionCoordinatorTests
         using var first = new CompletionCoordinator(sessions, Notify, _ => { }, clock);
         using var second = new CompletionCoordinator(sessions2, Notify, _ => { }, clock2);
         var started = await first.StartAsync(SessionType.Work);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25)); clock2.Set(started.PlannedEndAt.AddSeconds(-25));
+        await first.EvaluateAsync();
         clock.Set(started.PlannedEndAt); clock2.Set(started.PlannedEndAt);
         await Task.WhenAll(Task.Run(first.EvaluateAsync), Task.Run(second.EvaluateAsync));
         Assert.Equal(1, count);
@@ -256,6 +277,8 @@ public sealed class CompletionCoordinatorTests
         await sessions.InitializeAsync();
         using var coordinator = NewCoordinator(sessions, clock, out var notifications, out var reports);
         var started = await coordinator.StartAsync(SessionType.Work);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt); repo.FailWrites = true;
         await coordinator.EvaluateAsync();
         Assert.Equal(0, notifications.Count);
@@ -277,6 +300,8 @@ public sealed class CompletionCoordinatorTests
         await sessions.InitializeAsync();
         using var coordinator = NewCoordinator(sessions, clock, out var notifications, out _);
         var started = await coordinator.StartAsync(SessionType.Work);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt); repo.ReturnConflict = true;
         await coordinator.EvaluateAsync();
         Assert.Equal(0, notifications.Count);
@@ -296,6 +321,8 @@ public sealed class CompletionCoordinatorTests
         using var coordinator = new CompletionCoordinator(sessions, async _ =>
         { calls++; entered.SetResult(); await release.Task; }, _ => { }, clock);
         var started = await coordinator.StartAsync(SessionType.Work);
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await coordinator.EvaluateAsync();
         clock.Set(started.PlannedEndAt);
         Task completing = coordinator.EvaluateAsync();
         await entered.Task;
@@ -320,7 +347,7 @@ public sealed class CompletionCoordinatorTests
         using var coordinator = NewCoordinator(sessions, clock, out _, out _);
         var started = await coordinator.StartAsync(SessionType.Work);
         await Assert.ThrowsAsync<ActiveSessionAlreadyExistsException>(() => coordinator.StartAsync(SessionType.Break));
-        Assert.Equal(started.PlannedDuration, clock.Timer.LastDueTime);
+        Assert.Equal(CompletionCoordinator.CheckpointInterval, clock.Timer.LastDueTime);
         Assert.Equal(1L, store.ScalarRaw<long>("SELECT COUNT(*) FROM sessions"));
     }
 

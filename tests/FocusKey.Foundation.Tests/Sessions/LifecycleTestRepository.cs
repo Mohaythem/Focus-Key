@@ -57,4 +57,10 @@ internal sealed class LifecycleTestRepository(ISessionRepository inner) : ISessi
     public Task<IReadOnlyList<SessionRecord>> GetStartedBetweenAsync(DateTimeOffset fromInclusive,
         DateTimeOffset toExclusive, CancellationToken cancellationToken = default) =>
         inner.GetStartedBetweenAsync(fromInclusive, toExclusive, cancellationToken);
+
+    public Task<IReadOnlyList<SessionRecord>> GetEndedBetweenAsync(DateTimeOffset fromInclusive,
+        DateTimeOffset toInclusive, CancellationToken cancellationToken = default) =>
+        inner.GetEndedBetweenAsync(fromInclusive, toInclusive, cancellationToken);
+
+    public long DataVersion => inner.DataVersion;
 }

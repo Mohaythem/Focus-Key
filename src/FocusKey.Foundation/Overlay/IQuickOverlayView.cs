@@ -22,3 +22,9 @@ public interface IQuickOverlayView : IDisposable
     void ShowAndFocus();
     void Hide();
 }
+
+public interface IQuickOverlayDurationView : IQuickOverlayView
+{
+    DurationUnit AdjustmentUnit => DurationUnit.Minutes;
+    event Action<SessionType, int>? DurationAdjustmentRequested;
+}

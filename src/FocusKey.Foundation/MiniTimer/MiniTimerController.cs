@@ -23,6 +23,8 @@ public sealed class MiniTimerController(Func<CancellationToken, Task<SessionSnap
     public static string Format(TimeSpan remaining)
     {
         long seconds = Math.Max(0, (long)Math.Ceiling(remaining.TotalSeconds));
+        if (seconds >= 3600)
+            return string.Create(CultureInfo.InvariantCulture, $"{seconds / 3600}:{seconds % 3600 / 60:00}:{seconds % 60:00}");
         return string.Create(CultureInfo.InvariantCulture, $"{seconds / 60:00}:{seconds % 60:00}");
     }
     public async Task OpenAsync()

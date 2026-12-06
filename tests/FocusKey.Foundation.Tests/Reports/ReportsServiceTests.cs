@@ -146,8 +146,10 @@ public sealed class ReportsServiceTests
         var snapshot = await Service(store, TimeZoneInfo.Utc).ReadAsync(ReportPeriod.Weekly, new DateOnly(2026, 9, 13));
         Assert.Equal(1, snapshot.Totals.Started);
         Assert.Equal(TimeSpan.FromMinutes(5), snapshot.WeekFocus);
-        Assert.Equal(TimeSpan.FromMinutes(16), snapshot.PreviousWeekFocus);
-        Assert.Equal(TimeSpan.FromMinutes(-11), snapshot.WeekDifference);
+        // The boundary session (starts 1 tick before Aug 31, ends 00:29:59.9999999) now credits
+        // the previous week with its in-week share (30m - 1 tick) on top of the whole-day rows.
+        Assert.Equal(TimeSpan.FromTicks(TimeSpan.FromMinutes(46).Ticks - 1), snapshot.PreviousWeekFocus);
+        Assert.Equal(TimeSpan.FromTicks(TimeSpan.FromMinutes(-41).Ticks + 1), snapshot.WeekDifference);
     }
 
     [Fact]
@@ -240,17 +242,23 @@ public sealed class ReportsServiceTests
     }
 
     [Fact]
-    public async Task OvernightDurationBelongsWhollyToStartDayAndFocusTiesAreHonest()
+    public async Task OvernightDurationIsSplitAcrossMidnightAndFocusTiesAreHonest()
     {
         using var store = new SessionStore();
         var start = new DateTimeOffset(2026, 9, 2, 23, 50, 0, TimeSpan.Zero);
         await store.Repository.AddAsync(Finished(start, SessionType.Work, SessionStatus.Completed, 30));
         await store.Repository.AddAsync(Finished(start.AddHours(-12), SessionType.Work, SessionStatus.Completed, 30));
         var report = await Service(store, TimeZoneInfo.Utc).ReadAsync(ReportPeriod.Weekly, new(2026, 9, 2));
-        Assert.Equal(TimeSpan.FromHours(1), report.Totals.FocusTime);
+        // The overnight session (23:50 -> 00:20) credits 10 minutes to Sep 2 and 20 to Sep 3; the
+        // week ending Sep 2 therefore holds 30m + 10m, and the 20-minute remainder belongs to the
+        // next rolling window.
+        Assert.Equal(TimeSpan.FromMinutes(40), report.Totals.FocusTime);
         Assert.Equal(new[] { 9, 21 }, report.LeadingFocusPeriods.Select(p => p.StartHour));
         Assert.All(report.LeadingFocusPeriods, p => Assert.Equal(1, p.CompletedWork));
-        Assert.Equal(TimeSpan.FromHours(1), report.Trend[6].Totals.FocusTime);
+        Assert.Equal(TimeSpan.FromMinutes(40), report.Trend[6].Totals.FocusTime);
+        // The rolling week anchored Sep 3 still contains both days, so it holds the whole
+        // overnight session (30m split across its two days) plus the whole midday session.
+        Assert.Equal(TimeSpan.FromHours(1), (await Service(store, TimeZoneInfo.Utc).ReadAsync(ReportPeriod.Weekly, new(2026, 9, 3))).Totals.FocusTime);
         Assert.Equal(TimeSpan.Zero, (await Service(store, TimeZoneInfo.Utc).ReadAsync(ReportPeriod.Weekly, new(2026, 9, 10))).Totals.FocusTime);
     }
 

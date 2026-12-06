@@ -298,9 +298,10 @@ public sealed class ReportsHistoricalFocusTests
         var snapshotBefore = await reportsService.ReadAsync(ReportPeriod.Weekly, date);
         Assert.Equal(TimeSpan.FromSeconds(1829), snapshotBefore.Totals.FocusTime);
 
-        // Export to website CSV (1829s rounds to 30 minutes via MidpointRounding.AwayFromZero)
+        // Export to website CSV (1829s rounds to 30 minutes via MidpointRounding.AwayFromZero);
+        // native sessions travel under the sentinel project, never merged into imported rows.
         string exportedCsv = await historyService.ExportWebsiteCsvAsync();
-        Assert.Contains("20260910\t\"\"\t30\r\n", exportedCsv);
+        Assert.Contains($"20260910\t\"{HistoricalFocusService.NativeProjectSentinel}\"\t30{Environment.NewLine}", exportedCsv);
 
         // Internal report snapshot after export: MUST STILL BE exactly 1829 seconds (unmodified by export rounding)
         var snapshotAfter = await reportsService.ReadAsync(ReportPeriod.Weekly, date);

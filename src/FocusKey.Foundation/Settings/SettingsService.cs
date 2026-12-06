@@ -1,13 +1,43 @@
+using FocusKey.Foundation.Sessions;
+
 namespace FocusKey.Foundation.Settings;
 
 /// <summary>Application boundary for validated whole-record and individual settings updates.</summary>
-public sealed class SettingsService(ISettingsRepository repository)
+public sealed class SettingsService(ISettingsRepository repository, Func<string?>? createBackup = null)
 {
     private readonly ISettingsRepository _repository = repository ?? throw new ArgumentNullException(nameof(repository));
+    private readonly Func<string?>? _createBackup = createBackup;
     private readonly SemaphoreSlim _updates = new(1, 1);
 
-    public Task<ApplicationSettings> LoadAsync(CancellationToken cancellationToken = default) =>
-        _repository.LoadAsync(cancellationToken);
+    /// <summary>
+    /// The most recent load that had to repair corrupt persisted values, or null when the current
+    /// settings loaded cleanly. Retained after the repair so the UI can surface a one-time notice.
+    /// </summary>
+    public SettingsLoadOutcome? LastRecovery { get; private set; }
+
+    public async Task<ApplicationSettings> LoadAsync(CancellationToken cancellationToken = default)
+    {
+        SettingsLoadOutcome outcome = await _repository.LoadWithRecoveryAsync(cancellationToken).ConfigureAwait(false);
+        if (outcome.RepairedFields.Count > 0)
+        {
+            LastRecovery = outcome;
+        }
+
+        return outcome.Settings;
+    }
+
+    /// <summary>
+    /// Restores every setting to its default value, taking a database backup first. Returns the
+    /// backup path, or null when the backup could not be created (the restore still proceeds —
+    /// the defaults are valid values).
+    /// </summary>
+    public async Task<string?> RestoreDefaultsWithBackupAsync(CancellationToken cancellationToken = default)
+    {
+        string? backupPath = _createBackup?.Invoke();
+        await SaveAsync(ApplicationSettings.Default, cancellationToken).ConfigureAwait(false);
+        LastRecovery = null;
+        return backupPath;
+    }
 
     public async Task SaveAsync(ApplicationSettings settings, CancellationToken cancellationToken = default)
     {
@@ -22,6 +52,22 @@ public sealed class SettingsService(ISettingsRepository repository)
         UpdateAsync(current => current with { WorkDuration = value }, cancellationToken);
     public Task<ApplicationSettings> UpdateBreakDurationAsync(TimeSpan value, CancellationToken cancellationToken = default) =>
         UpdateAsync(current => current with { BreakDuration = value }, cancellationToken);
+
+    /// <summary>Apply a relative timer edit to the latest saved value under the settings write gate.</summary>
+    public Task<ApplicationSettings> AdjustDurationAsync(SessionType type, int direction, DurationUnit unit,
+        CancellationToken cancellationToken = default)
+    {
+        SessionDurationAdjustment.ValidateDirection(direction);
+        if (type is not (SessionType.Work or SessionType.Break)) throw new ArgumentOutOfRangeException(nameof(type));
+        TimeSpan step = SessionDurationAdjustment.StepFor(unit) * direction;
+        return UpdateAsync(current =>
+        {
+            TimeSpan value = (type == SessionType.Work ? current.WorkDuration : current.BreakDuration) + step;
+            // At a limit, leave the saved value unchanged rather than write an invalid duration.
+            if (!SessionDurationAdjustment.IsValid(value)) return current;
+            return type == SessionType.Work ? current with { WorkDuration = value } : current with { BreakDuration = value };
+        }, cancellationToken);
+    }
     public Task<ApplicationSettings> UpdateAppearanceAsync(Appearance value, CancellationToken cancellationToken = default) =>
         UpdateAsync(current => current with { Appearance = value }, cancellationToken);
     public Task<ApplicationSettings> UpdateContrastAsync(Contrast value, CancellationToken cancellationToken = default) =>

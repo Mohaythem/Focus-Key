@@ -282,8 +282,11 @@ public sealed class SessionPauseContinueTests
         SessionOutcome contOutcome = await completion.ContinueAsync(running.Id);
         Assert.Equal(SessionOutcomeKind.Continued, contOutcome.Kind);
 
-        // Advance to new planned end (T+10m + 2h + 20m = T+2h30m)
-        clock.Advance(TimeSpan.FromMinutes(20));
+        // Advance to new planned end (T+10m + 2h + 20m = T+2h30m). Model the real 30s checkpoint
+        // cadence: a fresh leg right before the due evaluation.
+        clock.Advance(TimeSpan.FromMinutes(20).Add(TimeSpan.FromSeconds(-25)));
+        await completion.EvaluateAsync();
+        clock.Advance(TimeSpan.FromSeconds(25));
         await completion.EvaluateAsync();
 
         // Now completion must fire exactly once!

@@ -25,9 +25,9 @@ public sealed class SessionLifecycleRaceTests
         var time = new ManualTimeProvider(running.PlannedEndAt);
         var results = await Task.WhenAll(new SessionCoordinator(first, time).InitializeAsync(),
             new SessionCoordinator(second, time).InitializeAsync());
-        Assert.Single(results, result => result.Kind == SessionRecoveryKind.Completed);
+        Assert.Single(results, result => result.Kind == SessionRecoveryKind.Interrupted);
         Assert.Single(results, result => result.Kind == SessionRecoveryKind.Conflict);
-        Assert.Equal(running with { Status = SessionStatus.Completed, EndedAt = running.PlannedEndAt },
+        Assert.Equal(running with { Status = SessionStatus.Interrupted, EndedAt = running.ResumedAt },
             await store.Repository.GetAsync(running.Id));
         Assert.Equal(1L, store.ScalarRaw<long>("SELECT COUNT(*) FROM sessions;"));
     }
@@ -138,7 +138,7 @@ public sealed class SessionLifecycleRaceTests
         Assert.Equal(running, await store.Repository.GetRunningAsync());
         Assert.Equal(0, repo.ConditionalWrites);
         repo.AfterRead = null;
-        Assert.Equal(SessionRecoveryKind.Completed, (await coordinator.InitializeAsync()).Kind);
+        Assert.Equal(SessionRecoveryKind.Interrupted, (await coordinator.InitializeAsync()).Kind);
     }
 
     [Fact]
@@ -152,7 +152,7 @@ public sealed class SessionLifecycleRaceTests
         var coordinator = new SessionCoordinator(repo, new ManualTimeProvider(running.PlannedEndAt));
         var result = await coordinator.InitializeAsync(cancellation.Token);
         Assert.True(cancellation.IsCancellationRequested);
-        Assert.Equal(SessionRecoveryKind.Completed, result.Kind);
+        Assert.Equal(SessionRecoveryKind.Interrupted, result.Kind);
         Assert.Same(result, await coordinator.InitializeAsync());
         Assert.Equal(1, repo.ConditionalWrites);
     }
@@ -194,6 +194,6 @@ public sealed class SessionLifecycleRaceTests
         await Assert.ThrowsAsync<SqliteException>(() => coordinator.InitializeAsync());
         Assert.Equal(running, await store.Repository.GetRunningAsync());
         store.ExecuteRaw("DROP TRIGGER reject_recovery;");
-        Assert.Equal(SessionRecoveryKind.Completed, (await coordinator.InitializeAsync()).Kind);
+        Assert.Equal(SessionRecoveryKind.Interrupted, (await coordinator.InitializeAsync()).Kind);
     }
 }

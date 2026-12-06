@@ -5,6 +5,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/FocusKey.Foundation.Tests/FocusKey.Foundation.Tests.csproj" />
+    <Project Path="tests/FocusKey.ProcessHarness/FocusKey.ProcessHarness.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/FocusKey.HistoricalRepair/FocusKey.HistoricalRepair.csproj" />

@@ -7,6 +7,10 @@ namespace FocusKey.Foundation.History;
 public sealed class SqliteHistoricalFocusRepository(SqliteConnectionFactory connections) : IHistoricalFocusRepository
 {
     private readonly SqliteConnectionFactory _connections = connections ?? throw new ArgumentNullException(nameof(connections));
+    private long _dataVersion;
+
+    /// <inheritdoc/>
+    public long DataVersion => Interlocked.Read(ref _dataVersion);
 
     public async Task<IReadOnlyList<HistoricalFocusRecord>> GetAllAsync(CancellationToken cancellationToken = default)
     {
@@ -199,6 +203,7 @@ public sealed class SqliteHistoricalFocusRepository(SqliteConnectionFactory conn
             }
 
             transaction.Commit();
+            Interlocked.Increment(ref _dataVersion);
             return new CsvImportResult(
                 Success: true,
                 RowsFound: totalRowsFound,

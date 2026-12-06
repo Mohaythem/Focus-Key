@@ -19,16 +19,17 @@ public sealed class SessionRecoveryTests
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    public async Task Startup_AtOrAfterPlannedEndCompletesAtPlannedEnd(int extraSeconds)
+    public async Task Startup_AtOrAfterPlannedEndDoesNotInventAbsentTime(int extraSeconds)
     {
         using var store = new SessionStore();
         SessionRecord running = TestSessions.Running();
         await store.Repository.AddAsync(running);
         var clock = new ManualTimeProvider(running.PlannedEndAt.AddSeconds(extraSeconds));
         SessionRecoveryResult result = await new SessionRecovery(store.Repository, clock).RecoverStartupAsync();
-        Assert.Equal(SessionRecoveryKind.Completed, result.Kind);
-        Assert.Equal(SessionStatus.Completed, result.Session!.Status);
-        Assert.Equal(running.PlannedEndAt, result.Session.EndedAt);
+        Assert.Equal(SessionRecoveryKind.Interrupted, result.Kind);
+        Assert.Equal(SessionStatus.Interrupted, result.Session!.Status);
+        Assert.Equal(running.ResumedAt, result.Session.EndedAt);
+        Assert.Equal(TimeSpan.Zero, result.Session.EffectiveDuration);
         Assert.True(result.ChangedStoredState);
         Assert.Equal(result.Session, await store.Repository.GetAsync(running.Id));
     }
@@ -105,7 +106,7 @@ public sealed class SessionRecoveryTests
         repo.FailWrites = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() => recovery.RecoverStartupAsync());
         repo.FailWrites = false;
-        Assert.Equal(SessionRecoveryKind.Completed, (await recovery.RecoverStartupAsync()).Kind);
+        Assert.Equal(SessionRecoveryKind.Interrupted, (await recovery.RecoverStartupAsync()).Kind);
     }
 
     [Fact]
@@ -119,7 +120,7 @@ public sealed class SessionRecoveryTests
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recovery.RecoverStartupAsync(cancellation.Token));
         Assert.Equal(SessionStatus.Running, (await store.Repository.GetAsync(running.Id))!.Status);
-        Assert.Equal(SessionRecoveryKind.Completed, (await recovery.RecoverStartupAsync()).Kind);
+        Assert.Equal(SessionRecoveryKind.Interrupted, (await recovery.RecoverStartupAsync()).Kind);
     }
 
     [Fact]
@@ -129,7 +130,7 @@ public sealed class SessionRecoveryTests
         SessionRecord running = TestSessions.Running();
         await store.Repository.AddAsync(running);
         var recovery = new SessionRecovery(store.Repository, new ManualTimeProvider(running.PlannedEndAt));
-        Assert.Equal(SessionRecoveryKind.Completed, (await recovery.RecoverStartupAsync()).Kind);
+        Assert.Equal(SessionRecoveryKind.Interrupted, (await recovery.RecoverStartupAsync()).Kind);
         Assert.Equal(SessionRecoveryKind.NoActiveSession, (await recovery.RecoverStartupAsync()).Kind);
     }
 }

@@ -16,6 +16,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\FocusKey.Foundation\FocusKey.Foundation.csproj" />
     <ProjectReference Include="..\..\tools\FocusKey.HistoricalRepair\FocusKey.HistoricalRepair.csproj" />
+    <ProjectReference Include="..\FocusKey.ProcessHarness\FocusKey.ProcessHarness.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <ItemGroup>

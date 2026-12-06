@@ -32,7 +32,7 @@ public sealed record SessionRecord
         init => _startedAt = value.ToUniversalTime();
     }
 
-    /// <summary>The instant the current active leg of the session was resumed or started.</summary>
+    /// <summary>The start of the current active leg: start, continue, or last durable checkpoint.</summary>
     public DateTimeOffset ResumedAt
     {
         get => _resumedAt == default ? _startedAt : _resumedAt;

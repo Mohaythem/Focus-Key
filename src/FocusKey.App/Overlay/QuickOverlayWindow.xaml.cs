@@ -20,7 +20,7 @@ using FocusKey.Shell;
 namespace FocusKey.Overlay;
 
 /// <summary>A reusable native utility surface; all session behavior belongs to its controller.</summary>
-public sealed partial class QuickOverlayWindow : Window, IQuickOverlayView
+public sealed partial class QuickOverlayWindow : Window, IQuickOverlayDurationView
 {
     private QuickOverlayState _state = new(SessionType.Work, true, false, null);
     private bool _visible;
@@ -123,6 +123,8 @@ public sealed partial class QuickOverlayWindow : Window, IQuickOverlayView
     public event Action? StartNewRequested;
     public event Action? StopRequested;
     public event Action? DismissRequested;
+    public event Action<SessionType, int>? DurationAdjustmentRequested;
+    public DurationUnit AdjustmentUnit => DurationUnit.Minutes;
 
     internal void ApplyAppearance(Appearance appearance, ThemePalette? palette = null, Contrast contrast = Contrast.Standard)
     {
@@ -238,8 +240,10 @@ public sealed partial class QuickOverlayWindow : Window, IQuickOverlayView
         PauseButton.Content = state.IsBusy ? "Please wait…" : isPaused ? "Continue" : "Pause";
         AutomationProperties.SetName(PauseButton, isPaused ? "Continue session" : "Pause session");
 
-        StopButton.IsEnabled = false;
-        StopButton.Visibility = Visibility.Collapsed;
+        // Fix #12: the stop action is available for any active session — controller.StopAsync was
+        // always wired; the no-X design previously hid it for running sessions.
+        StopButton.IsEnabled = hasActive && !state.IsBusy;
+        StopButton.Visibility = hasActive ? Visibility.Visible : Visibility.Collapsed;
         AutomationProperties.SetName(StopButton, "Stop session");
 
         StartNewButton.Visibility = isPaused ? Visibility.Visible : Visibility.Collapsed;
@@ -366,6 +370,8 @@ public sealed partial class QuickOverlayWindow : Window, IQuickOverlayView
         PaintCard(BreakCard, BreakLabel, BreakDuration, BreakDot, !isWorkSelected, _colors.Break, isDark);
 
         StartButton.IsEnabled = state.CanStart && !state.IsBusy;
+        DecreaseDurationButton.IsEnabled = IncreaseDurationButton.IsEnabled =
+            state.Active is null && state.CanStart && !state.IsBusy;
         StartButton.Content = state.IsBusy ? "Please wait…" : "Start";
         string chosenDuration = isWorkSelected ? WorkDuration.Text : BreakDuration.Text;
         AutomationProperties.SetName(StartButton, $"Start {state.Selected} session, {chosenDuration}");
@@ -592,6 +598,8 @@ public sealed partial class QuickOverlayWindow : Window, IQuickOverlayView
     private void OnWorkClicked(object sender, RoutedEventArgs args) => SelectionRequested?.Invoke(SessionType.Work);
     private void OnBreakClicked(object sender, RoutedEventArgs args) => SelectionRequested?.Invoke(SessionType.Break);
     private void OnStartClicked(object sender, RoutedEventArgs args) => StartRequested?.Invoke();
+    private void OnDecreaseDurationClick(object sender, RoutedEventArgs args) => DurationAdjustmentRequested?.Invoke(_state.Selected, -1);
+    private void OnIncreaseDurationClick(object sender, RoutedEventArgs args) => DurationAdjustmentRequested?.Invoke(_state.Selected, 1);
     private void OnPauseClicked(object sender, RoutedEventArgs args)
     {
         if (_state.Active is { Status: SessionStatus.Paused }) StartRequested?.Invoke();
@@ -602,6 +610,9 @@ public sealed partial class QuickOverlayWindow : Window, IQuickOverlayView
 
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        var focusedControl = FocusManager.GetFocusedElement(Surface.XamlRoot);
+        if ((args.Key == VirtualKey.Enter || args.Key == VirtualKey.Space) &&
+            (ReferenceEquals(focusedControl, DecreaseDurationButton) || ReferenceEquals(focusedControl, IncreaseDurationButton))) return;
         switch (args.Key)
         {
             case VirtualKey.Escape:
@@ -633,9 +644,29 @@ public sealed partial class QuickOverlayWindow : Window, IQuickOverlayView
                     FocusSelection();
                 }
                 break;
+            case VirtualKey.Up:
+            case VirtualKey.Down:
+                if ((NativeMethods.GetKeyState(0x11) & 0x8000) != 0 ||
+                    (NativeMethods.GetKeyState(0x12) & 0x8000) != 0 ||
+                    (NativeMethods.GetKeyState(0x5B) & 0x8000) != 0 ||
+                    (NativeMethods.GetKeyState(0x5C) & 0x8000) != 0) break;
+                if (_state.Active is null && _state.CanStart && !_state.IsBusy)
+                {
+                    args.Handled = true;
+                    DurationAdjustmentRequested?.Invoke(_state.Selected, args.Key == VirtualKey.Up ? 1 : -1);
+                }
+                break;
             case VirtualKey.Enter:
             case VirtualKey.Space:
                 if (args.KeyStatus.WasKeyDown) break;
+                // Fix #12 keyboard access: when the Stop button holds focus, Enter/Space must stop
+                // the session — not fall through to the state-based routing (which would pause).
+                if (ReferenceEquals(FocusManager.GetFocusedElement(Surface.XamlRoot), StopButton))
+                {
+                    args.Handled = true;
+                    StopRequested?.Invoke();
+                    break;
+                }
                 args.Handled = true;
                 if (_state.Active is { Status: SessionStatus.Running })
                 {

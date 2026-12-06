@@ -27,6 +27,7 @@ public partial class App : Application
     private InstanceActivationSignal? _activationSignal;
     private QuickOverlayController? _quickOverlay;
     private QuickOverlayWindow? _quickOverlayWindow;
+    private Task _timerDurationUpdates = Task.CompletedTask;
     private CompletionCoordinator? _completion;
     private bool _isExiting;
     private Appearance? _appliedAppearance;
@@ -35,6 +36,8 @@ public partial class App : Application
     private volatile bool _startSoundEnabled = true;
     private volatile bool _completionSoundEnabled = true;
     private NativeMethods.SubclassProc? _windowSubclassProc;
+    private SettingsLoadOutcome? _pendingSettingsRecovery;
+    private string? _pendingShellNotice;
 
     public App()
     {
@@ -82,10 +85,12 @@ public partial class App : Application
             _startup.Logger.Info("Single-instance shell ownership acquired.");
             var integration = new WindowsShellIntegration(initialSettings.GlobalShortcut, initialSettings.MainWindowShortcut);
             _shellIntegration = integration;
+            integration.DiagnosticSink = message => _startup?.Logger.Warning(message);
             ApplyThemePalettes(_startup.Appearance.LightPalette, _startup.Appearance.DarkPalette);
             _window = new MainWindow(_startup, StartSessionAsync, StopSessionAsync,
                 exception => _startup?.Logger.Error("Main-page operation failed.", exception), RefreshSettingsAsync,
-                integration, PauseSessionAsync, ContinueSessionAsync, _sounds);
+                integration, PauseSessionAsync, ContinueSessionAsync, _sounds, StartDurationSessionAsync, AdjustDefaultDurationAsync,
+                () => new ShellStartupStatus(integration.IsTrayAdded, integration.IsOverlayHotkeyRegistered, integration.IsMainWindowHotkeyRegistered));
             _window.ApplyShortcut(initialSettings.GlobalShortcut);
             _window.GlobalShortcutUpdated += shortcut => _quickOverlayWindow?.ApplyShortcut(shortcut);
             _window.SetActivityCollapsed(initialSettings.ActivityCollapsed);
@@ -109,22 +114,59 @@ public partial class App : Application
             integration.ClockChangedOrResumed += _completion.RequestEvaluation;
             integration.ClockChangedOrResumed += () =>
             {
+                // A clock jump leaves a stale checkpoint that looks like sleep; the flag keeps the
+                // documented clock-change policy (complete at the planned end) for this evaluation.
+                _completion.MarkClockChange();
                 TimeZoneInfo.ClearCachedData();
                 _window?.RefreshPages();
                 if (_quickOverlay is not null) _ = _quickOverlay.RefreshIfVisibleAsync();
             };
+            // Fix #5: a resume with a still-running overdue session means the machine slept through
+            // the planned end (an awake machine completes within one checkpoint interval), so the
+            // session is interrupted at its last durable checkpoint — sleep is never credited. The
+            // interrupt is awaited before the evaluation so the two cannot race.
+            integration.SystemResumed += () => { _ = OnSystemResumedAsync(); };
             _quickOverlay = new QuickOverlayController(CreateQuickOverlay,
                 _startup.Sessions.GetActiveAsync, _startup.Sessions.GetDurationsAsync, StartSessionAsync, StopSessionAsync,
-                PauseSessionAsync, ContinueSessionAsync);
+                PauseSessionAsync, ContinueSessionAsync, StartDurationSessionAsync, AdjustDefaultDurationAsync);
             _quickOverlay.ErrorOccurred += exception => _startup?.Logger.Error("Quick overlay operation failed.", exception);
-            _shell = new BackgroundShell(integration, ShutdownSessionsAsync);
-            _shell.ActivationRequested += OnShellActivation;
-            _shell.ErrorOccurred += OnShellError;
-            _shell.Exited += OnShellExited;
-            _shell.Start();
+            try
+            {
+                _shell = new BackgroundShell(integration, ShutdownSessionsAsync);
+                _shell.ActivationRequested += OnShellActivation;
+                _shell.ErrorOccurred += OnShellError;
+                _shell.Exited += OnShellExited;
+                _shell.Start();
+            }
+            catch (Exception shellFailure)
+            {
+                // A failed shell must not kill the app: continue without tray and global shortcuts;
+                // the main window remains the only activation surface.
+                _startup?.Logger.Error("Windows shell integration failed; continuing without tray and global shortcuts.", shellFailure);
+                _shell?.Dispose();
+                _shell = null;
+            }
             await _completion.EvaluateAsync();
-            _activationSignal.Listen(_window.DispatcherQueue, () => _shell.RequestActivation(ShellActivationKind.ShowWindow));
-            _startup.Logger.Info($"Shell ready: tray added; {integration.CurrentShortcut} registered.");
+            _activationSignal.Listen(_window.DispatcherQueue, () => _shell?.RequestActivation(ShellActivationKind.ShowWindow));
+            var shellProblems = CollectShellProblems(integration);
+            _startup.Logger.Info(_shell is null
+                ? "Shell unavailable: continuing without tray and global shortcuts."
+                : shellProblems.Length == 0
+                    ? $"Shell ready: tray added; both shortcuts registered ({integration.CurrentShortcut}, {integration.CurrentMainWindowShortcut})."
+                    : $"Shell ready with problems: {string.Join("; ", shellProblems)}.");
+            if (shellProblems.Length > 0)
+            {
+                // Fix #4: registration failures are announced, never silent.
+                string notice = $"Could not register: {string.Join("; ", shellProblems)}.\nOpen Settings → Shortcuts to pick a free shortcut.";
+                if (_shell is not null && integration.IsTrayAdded)
+                {
+                    integration.ShowTrayMessage("Focus Key", notice);
+                }
+                else
+                {
+                    _pendingShellNotice = notice;
+                }
+            }
             if (!isStartupLaunch)
             {
                 _window.Activate();
@@ -145,9 +187,25 @@ public partial class App : Application
                 {
                     _window.OpenToday();
                 }
+                if (_startup.Settings.LastRecovery is { } recovery)
+                {
+                    await _window.ShowSettingsRecoveryNoticeAsync(recovery);
+                }
+                await ShowPendingShellNoticeAsync();
+            }
+            else if (_shell is null)
+            {
+                // Without a tray there is no way to open the app later — show the window even on a
+                // startup launch.
+                _startup.Logger.Warning("Startup launch without shell; showing the main window instead of hiding to tray.");
+                _window.Activate();
+                _window.OpenToday();
+                await ShowPendingSettingsRecoveryNoticeAsync();
+                await ShowPendingShellNoticeAsync();
             }
             else
             {
+                _pendingSettingsRecovery = _startup.Settings.LastRecovery;
                 _startup.Logger.Info("Startup launch detected (--startup): starting quietly in system tray.");
                 _window.AppWindow.Hide();
             }
@@ -313,6 +371,9 @@ public partial class App : Application
         if (_startup is null || _isExiting) return;
         var startup = _startup;
         var currentSettings = await startup.Settings.LoadAsync();
+        var durations = new SessionDurations(currentSettings.WorkDuration, currentSettings.BreakDuration);
+        _window?.ApplySavedDurations(durations);
+        _quickOverlay?.ApplySavedDurations(durations);
         _sessionSoundsEnabled = currentSettings.SessionSoundsEnabled;
         _startSoundEnabled = currentSettings.StartSoundEnabled;
         _completionSoundEnabled = currentSettings.CompletionSoundEnabled;
@@ -438,10 +499,53 @@ public partial class App : Application
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_window);
         NativeMethods.ForceForeground(hwnd);
         _window.OpenToday();
+        _ = ShowPendingSettingsRecoveryNoticeAsync();
+        _ = ShowPendingShellNoticeAsync();
+    }
+
+    private async Task ShowPendingSettingsRecoveryNoticeAsync()
+    {
+        if (_pendingSettingsRecovery is not { } recovery || _window is null) return;
+        _pendingSettingsRecovery = null;
+        await _window.ShowSettingsRecoveryNoticeAsync(recovery);
+    }
+
+    private async Task ShowPendingShellNoticeAsync()
+    {
+        if (_pendingShellNotice is not { } notice || _window is null) return;
+        _pendingShellNotice = null;
+        await _window.ShowShellStartupNoticeAsync(notice);
+    }
+
+    private async Task OnSystemResumedAsync()
+    {
+        if (_completion is null) return;
+        try
+        {
+            await _completion.InterruptOverdueAfterResumeAsync();
+            TimeZoneInfo.ClearCachedData();
+            _window?.RefreshPages();
+            if (_quickOverlay is not null) await _quickOverlay.RefreshIfVisibleAsync();
+            _completion.RequestEvaluation();
+        }
+        catch (Exception exception)
+        {
+            _startup?.Logger.Error("Resume handling failed.", exception);
+        }
+    }
+
+    private static string[] CollectShellProblems(WindowsShellIntegration integration)
+    {
+        var problems = new List<string>();
+        if (!integration.IsTrayAdded) problems.Add("the system tray icon");
+        if (!integration.IsOverlayHotkeyRegistered) problems.Add($"the Quick Overlay shortcut ({integration.CurrentShortcut})");
+        if (!integration.IsMainWindowHotkeyRegistered) problems.Add($"the Open Focus Key shortcut ({integration.CurrentMainWindowShortcut})");
+        return problems.ToArray();
     }
 
     private async Task<SessionRecord> StartSessionAsync(SessionType type, CancellationToken cancellationToken)
     {
+        await _timerDurationUpdates;
         SessionRecord session = await _completion!.StartAsync(type, cancellationToken);
         _sounds?.PlayStartTick();
         _window?.RefreshPages();
@@ -459,6 +563,38 @@ public partial class App : Application
         _window?.RefreshPages();
         if (_quickOverlay is not null) await _quickOverlay.RefreshIfVisibleAsync();
         return result;
+    }
+
+    private Task<SessionDurations> AdjustDefaultDurationAsync(SessionType type, int direction, DurationUnit unit, CancellationToken token)
+    {
+        var write = SaveDefaultDurationAfterAsync(_timerDurationUpdates, type, direction, unit, token);
+        _timerDurationUpdates = ObserveDurationSaveAsync(write);
+        return write;
+    }
+
+    private static async Task ObserveDurationSaveAsync(Task write)
+    {
+        // Each requesting controller reports its own failure. Keep the shared drain usable for retry/start.
+        try { await write; } catch { }
+    }
+
+    private async Task<SessionDurations> SaveDefaultDurationAfterAsync(Task? previous, SessionType type, int direction,
+        DurationUnit unit, CancellationToken token)
+    {
+        if (previous is not null) await previous;
+        var settings = await Task.Run(() => _startup!.Settings.AdjustDurationAsync(type, direction, unit, token), token);
+        var durations = new SessionDurations(settings.WorkDuration, settings.BreakDuration);
+        _window?.ApplySavedDurations(durations);
+        _quickOverlay?.ApplySavedDurations(durations);
+        return durations;
+    }
+
+    private async Task<SessionRecord> StartDurationSessionAsync(SessionType type, TimeSpan duration, CancellationToken token)
+    {
+        var session = await _completion!.StartAsync(type, duration, token);
+        _sounds?.PlayStartTick();
+        _window?.RefreshPages();
+        return session;
     }
 
     private async Task<SessionOutcome> PauseSessionAsync(SessionId expectedId, CancellationToken cancellationToken)
@@ -487,13 +623,15 @@ public partial class App : Application
 
     private async Task ShutdownSessionsAsync()
     {
-        if (_window is not null) await _window.FlushSettingsAsync();
+        // Stop accepting timer edits before capturing the final queued writes.
+        _isExiting = true;
         _quickOverlay?.Dismiss();
         _window?.HideToday();
-        if (_startup is null) return;
-        _isExiting = true;
         try
         {
+            if (_quickOverlay is not null) await _quickOverlay.FlushDurationChangesAsync();
+            if (_window is not null) await _window.FlushSettingsAsync();
+            if (_startup is null) return;
             SessionRecoveryResult result = _completion is not null
                 ? await _completion.ShutdownAsync()
                 : await _startup.Sessions.ShutdownAsync();
@@ -539,7 +677,19 @@ public partial class App : Application
 
     private async void OnExplicitExitRequested()
     {
-        try { if (_shell is not null) await _shell.ExitAsync(); }
+        try
+        {
+            if (_shell is not null)
+            {
+                await _shell.ExitAsync();
+            }
+            else
+            {
+                // Degraded mode without a shell: release and exit directly.
+                ReleaseResources();
+                Exit();
+            }
+        }
         catch (Exception exception) { OnShellError(exception); }
     }
 
@@ -582,7 +732,25 @@ public partial class App : Application
 
     private void OnXamlUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs args)
     {
-        Record("Unhandled XAML exception.", args.Exception);
+        // Fix #9: a rendering error must not kill the whole app — mark the exception handled,
+        // record it, and surface a local notice. If the UI becomes unusable, the user can still
+        // quit from the tray.
+        args.Handled = true;
+        Record("Unhandled XAML exception (kept alive).", args.Exception);
+        ShowRuntimeErrorNotice(args.Exception);
+    }
+
+    private void ShowRuntimeErrorNotice(Exception exception)
+    {
+        string message = $"Focus Key hit an unexpected error and recovered.\n\n{exception.Message}";
+        if (_window is not null && !_isExiting)
+        {
+            _ = _window.ShowRuntimeErrorNoticeAsync(message);
+        }
+        else
+        {
+            FatalError.ShowMessage("Focus Key", message);
+        }
     }
 
     private void OnDomainUnhandledException(object sender, System.UnhandledExceptionEventArgs args)

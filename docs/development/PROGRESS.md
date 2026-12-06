@@ -1,7 +1,72 @@
 # Focus Key — Project Progress & State Checkpoint
 
+## Latest correction — Fixed minute steps and automatic hours (2026-10-16)
+
+- The user clarified that hours/minutes/seconds refer to timer display, not an adjustment-unit selector. Removed both unit pickers and their input/scale hooks. Today and Quick Overlay always send one-minute changes; held arrows and the single minus/plus beside Start remain.
+- Today idle/active/navigation and the shared MiniTimer formatter display hours automatically at 60 minutes: 59:59, 1:00:00, 1:01:00 and 2:00:00. Quick Overlay cards already use automatic hours; its active countdown uses the corrected shared MiniTimer formatter.
+- Settings persistence and session-state guards remain. This is a localized correction; no UI automation was performed.
+- Targeted command: `dotnet test tests/FocusKey.Foundation.Tests/FocusKey.Foundation.Tests.csproj -c Release --no-restore --filter "FullyQualifiedName~TimerDurationEditingTests|FullyQualifiedName~QuickOverlayControllerTests|FullyQualifiedName~MiniTimer" --logger "console;verbosity=minimal"`: **68 passed / 0 failed / 0 skipped**. Includes 59/60/61/120-minute display boundaries. The prior 1,204-test full-suite result is historical, before this formatting correction.
+- Release self-contained win-x64 publish succeeded under `artifacts/local-update/20261016-minute-only/`; NU1900 vulnerability-metadata warning remains. Local installation completed after normal shutdown and backup: 526 installed files matched payload SHA-256. Process 10292 started from the installed path; startup logs confirmed Today creation and Shift+F3 registration. Backup: `artifacts/local-update/20261016-minute-only/installed-before`. This update did not produce a new installer or change installed registration.
+
+
 ## Current Goal
-Repository takeover bug-fix & Reports reliability pass: Quick Overlay keyboard focus, Reports always entering on Week against the live date, a root-cause fix for stale Reports dates, and a safe one-time correction for future-dated historical/sample focus data.
+Phase 24: durable interrupted-session recovery, historical daily navigation, and pre-start timer controls. The latest user correction requires fixed one-minute steps, automatic hours display at 60 minutes, held-key/button repeat, minus/plus beside Start, softer selection focus, and persistence into Settings. Both unit selectors are removed. Running/Paused adjustment remains unavailable. A local installed-app update is authorized. UI testing remains with the user.
+
+## Earlier implementation — Timer units, repeat and Settings sync (2026-10-16; unit selector superseded)
+
+- Kept original Work/Break cards. Softened Today selection stroke to one pixel with a single thin focus indication.
+- Added one minus button left of Start and one plus button right of Start on Today and Quick Overlay. Native RepeatButtons support press-and-hold; Up/Down key repeats also adjust duration.
+- Added Seconds/Minutes/Hours selection. One step equals one chosen unit; the default unit is Minutes. The unit picker retains native input behavior. Enter/Space on an adjustment button does not start a session.
+- Timer edits now persist to Work/Break Settings. SettingsService applies deltas under its existing serialized read-modify-write gate, preserving unrelated preferences. App broadcasts committed values to Today, overlay and clean Settings fields; Settings edits also refresh timers.
+- Queued repeats finish before Start and normal exit. Shutdown hides the controllers before draining writes; this blocks new repeat input while preserving all already accepted steps. Active/Paused and historical-date edits remain blocked. Older read results cannot overwrite a newly saved duration. No schema, dependencies, version or active-session record changes.
+- Full suite: **1,204 passed / 0 failed / 0 skipped**. Includes isolated SQLite persistence/reopen, concurrent relative edits, unit resolution, bounds, start barriers, Running/Paused guards, save-failure recovery and stale-read protection. Command: `dotnet test tests/FocusKey.Foundation.Tests/FocusKey.Foundation.Tests.csproj -c Release --no-restore --logger "trx;LogFileName=timer-polish-final.trx"`.
+- Release self-contained win-x64 publish succeeded. NU1900 reported unavailable NuGet vulnerability metadata; vulnerability status is not verified. Final package root: `artifacts/local-update/20261016-timer-polish-final/`.
+- Installer: **64,766,207 bytes**, SHA-256 `DCE98C00528F4C5CD8F787EB845957AD5401C5B84689CAC522A64B8A1E0558E9`. Payload contains 526 files and PRI; no source, tests, repair tools, databases or logs.
+- Installation completed with normal shutdown and backup under `installed-before`. **526 installed files matched payload SHA-256**. Final installed process **23928** launched from the normal installed path. Startup log confirmed main-window creation and Shift+F3 registration. Backup: `artifacts/local-update/20261016-timer-polish-final/installed-before`. The earlier interim package remains preserved separately.
+- Antigravity exploration `agy-0c1e3630` completed and traced the implemented persistence, queue, version and broadcast paths. Its statements that all layers have identical bounds and that invalid steps clamp are imprecise: storage accepts broader positive whole-second values, while quick controls reject an invalid step and retain the current saved value. Final scoped review `agy-4122f53a` failed with `Agent execution failed`; a smaller exact-method review was retried through `gemini_code_search`, then stopped after it returned no result. No successful independent final review is claimed. Root diff review, 1,204 passing tests, Release publish, installed-file hashes and startup logs are the completed verification.
+- UI acceptance remains exclusively with the user. No commit, push, tag or public release.
+
+## Earlier Selection — Original Design and Arrow Keys (2026-10-16; superseded)
+
+- The user rejected the visible per-card button arrangement after the local update. Restored Quick Overlay XAML to its original HEAD layout and restored the Today selector block without disturbing daily navigation.
+- Left/Right retains Work/Break selection. Up adds five minutes; Down removes five minutes, before Start only. Held-key repeats do not repeatedly change the duration. Modified shortcuts do not change duration.
+- In Today, Up/Down adjustment is scoped to launcher cards/Start focus. Text fields, sidebar/drawer navigation, date controls, historical days and active sessions retain their normal behavior.
+- Temporary duration controllers and default-preservation tests remain. Targeted tests after keyboard wiring: **72 passed / 0 failed / 0 skipped**. The same Foundation code passed **1,192 tests** in the full suite immediately before this visual/key-routing change.
+- Self-contained Release publish succeeded under `artifacts/local-update/20261016-keyboard/`. NU1900 still reports unavailable vulnerability metadata.
+- Antigravity's old visible-card-layout job `agy-78592012` was cancelled because the user replaced that design, not because of elapsed time. A bounded review of the current keyboard handlers and controller guards was requested through `gemini_code_search`.
+- The per-card update below is historical; a second local installer replaces it with the original design and keyboard controls. Final installer verification is recorded after execution.
+- Keyboard-layout installation completed: **526 installed payload files matched SHA-256**, with a separate `installed-before` backup under `artifacts/local-update/20261016-keyboard/`. Installed process **20328** started from the normal installed path; log confirmed main-window creation and Shift+F3 registration. User data/settings were retained; no schema or version change.
+- Final keyboard installer: **64,751,232 bytes**, SHA-256 `13CB6AA5BCFBA139E836F87411D13232DDB8F45540D30321BBB189426EEECEBA`. No commit, push, tag or public release was made.
+- Bounded Antigravity keyboard review completed. Its modifier-key and active Left/Right observations concern pre-existing handlers, not the new Up/Down path, which already checks modifiers and active status. Its paused-focus concern was checked against Render: `PauseButton` is deliberately reused as Continue while paused and remains the correct target. No additional change to the final keyboard implementation was warranted. Broader legacy shortcut policy remains unchanged and is not claimed as manually verified.
+
+## Current Follow-up — Timer Controls and Local Update (2026-10-16)
+
+- Removed active-session duration controls and their overlay controller callback. Running and Paused sessions reject preparation changes.
+- Moved minus/duration/plus inside each Work and Break card in Quick Overlay and Today, using sibling controls instead of nested Buttons. Removed the duplicate adjustment row below overlay cards.
+- Today now starts with a temporary duration override without changing Settings. Fresh entry, date navigation and completion reset the override.
+- Full tests: **1,192 passed / 0 failed / 0 skipped**, including six new controller cases. Targeted tests: **72 passed**.
+- Self-contained Release publish and local Inno compilation passed. NU1900 still reports unavailable NuGet vulnerability metadata.
+- Antigravity read-only review `agy-78592012` is in progress. Local installation will follow review; no public release/version bump or Git operations are authorized.
+- Local installation completed while the independent review continued: the previous test process exited normally; installed program files were backed up to `artifacts/local-update/20261016-controls/installed-before`; Inno exited successfully without restart; all **526 payload files** matched installed SHA-256 values. Installed process **26900** launched from `%LOCALAPPDATA%\Programs\Focus Key\FocusKey.exe`; startup log confirmed schema 14, settings loaded, main window created and Shift+F3 registered. This verifies installation/startup, not UI acceptance. No database file was packaged, reset or repaired.
+- Package provenance, commands, behavior and boundaries: [Timer controls follow-up](TIMER_CONTROLS_FOLLOWUP.md).
+
+The Phase 24 audit below records the earlier implementation. Its active-adjustment UI policy is superseded by this follow-up.
+
+## Current Pass — Session Reliability (2026-10-15)
+
+- Baseline: branch `native/phased-rewrite`, commit `96b5066`; 1,162 tests passed. The only pre-existing untracked content was `old data/`, left untouched.
+- Root cause: Start already committed its row. Early startup recovery erased the unsaved running leg; overdue startup recovery fabricated completion. No periodic progress checkpoint existed.
+- Fix: checkpoint Running progress every nominal 30 seconds using existing active-leg fields. Restart always interrupts at last saved progress, before or after deadline. No migration or new runtime package.
+- Timer: temporary five-minute Work/Break changes leave Settings unchanged; active atomic changes retain identity/elapsed and re-arm scheduling. Quick-control range: one second through 24 hours. Adjustments save progress as well as the plan.
+- Daily: extend existing Today with previous/next/Today navigation, live-date entry reset, SQLite history, future clamp and midnight refresh. Terminal activity displays effective active duration. Existing partial-time metric definitions and Reports behavior remain.
+- Antigravity: two read-only investigations and final review `agy-f0054afe` completed. Review identified checkpoint postponement during repeated duration changes and a minimum-date query underflow. The first was already corrected during review and verified by its regression test; the second is now corrected with UTC/-14/+14 boundary coverage. Review statements about a failing test were not accepted as executed evidence; Codex ran the tests.
+- Final verification: `dotnet test tests/FocusKey.Foundation.Tests/FocusKey.Foundation.Tests.csproj -c Release --no-restore --logger "trx;LogFileName=session-reliability.trx"`: **1,186 passed / 0 failed / 0 skipped** (53 seconds). Includes real process Start → persist → forced kill → new process recovery for Work/Break, before/after deadline, isolated SQLite integrity/idempotency, and unchanged Completed/Stopped history.
+- Final `dotnet build src/FocusKey.App/FocusKey.App.csproj -c Release --no-restore`: **succeeded, 1 warning / 0 errors**. The warning is NU1900: NuGet vulnerability metadata could not be loaded. Earlier builds before fresh restore had 0 warnings; the final result supersedes them. The required commands without `--no-restore` also ran before the final boundary correction: 1,183 tests passed and App build succeeded with NU1900 restore/build warnings.
+- User steering: all further UI testing belongs to the user. No Task Manager, keyboard, layout, theme or physical sleep/restart acceptance is claimed. An early isolated launch attempt was stopped; the real installed app was left running and unchanged.
+- Git: implementation remains uncommitted on `native/phased-rewrite`; no push, tag, release, version bump, installer or real-data mutation.
+- Full audit, 14-scenario policy matrix, file responsibilities and limitations: [Phase 24 report](PHASE24_SESSION_RELIABILITY.md).
+
+The older checkpoints below are historical and do not describe the current working tree.
 
 _Prior goal (completed, retained for context):_ Import historical monthly focus data from screenshots into Focus Key's SQLite database without fabricating session records.
 

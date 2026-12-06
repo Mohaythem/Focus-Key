@@ -162,18 +162,32 @@
                 </Grid>
 
                 <!-- Start Button (Idle mode) -->
+                <Grid ColumnSpacing="8">
+                 <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                 </Grid.ColumnDefinitions>
+                 <RepeatButton x:Name="DecreaseDurationButton" Content="−" Click="OnDecreaseDurationClick"
+                               Width="40" Height="40" FontSize="18" Delay="400" Interval="90" TabIndex="2"
+                               AutomationProperties.Name="Decrease selected session duration"/>
                 <Button
                     x:Name="StartButton"
+                    Grid.Column="1"
                     Style="{StaticResource FkOverlayStartButton}"
                     Content="Start"
                     UseSystemFocusVisuals="True"
                     FocusVisualPrimaryBrush="{ThemeResource FkSecondary}"
                     FocusVisualSecondaryBrush="Transparent"
                     FocusVisualPrimaryThickness="1"
-                    TabIndex="2"
+                    TabIndex="3"
                     Height="40"
                     AutomationProperties.Name="Start"
                     Click="OnStartClicked" />
+                 <RepeatButton x:Name="IncreaseDurationButton" Grid.Column="2" Content="+" Click="OnIncreaseDurationClick"
+                               Width="40" Height="40" FontSize="18" Delay="400" Interval="90" TabIndex="4"
+                               AutomationProperties.Name="Increase selected session duration"/>
+                </Grid>
 
                 <!-- Keyboard shortcuts (Idle mode) -->
                 <StackPanel

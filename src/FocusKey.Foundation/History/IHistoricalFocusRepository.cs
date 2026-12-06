@@ -38,4 +38,11 @@ public interface IHistoricalFocusRepository
         int invalidRows,
         int duplicateRows = 0,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Monotonic version of the stored history data: incremented on every successful import, so
+    /// report projections can cache expensive whole-table computations and invalidate them when
+    /// history changes. Zero until the first import.
+    /// </summary>
+    long DataVersion { get; }
 }

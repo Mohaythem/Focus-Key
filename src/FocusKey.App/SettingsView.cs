@@ -79,13 +79,18 @@ internal sealed class SettingsView : UserControl
     private readonly ToggleSwitch _startWithWindows = new() { OnContent = "On", OffContent = "Off", MinWidth = 0 };
     private readonly Button _importHistoryButton = new() { Content = "Import history…", FontSize = 12, Padding = new Thickness(12, 6, 12, 6) };
     private readonly Button _exportHistoryButton = new() { Content = "Export history…", FontSize = 12, Padding = new Thickness(12, 6, 12, 6) };
+    private readonly Button _restoreDefaultsButton = new() { Content = "Restore defaults…", FontSize = 12, Padding = new Thickness(12, 6, 12, 6) };
     private readonly FocusKey.Foundation.Shell.IWindowsStartupService _windowsStartup;
     private readonly FocusKey.Foundation.History.HistoricalFocusService _historyService;
+    private readonly SettingsService _settingsService;
     private readonly Func<Task> _refreshReports;
     private readonly Func<IntPtr> _getWindowHandle;
     private readonly Action<Exception> _report;
     private readonly Action? _previewStart;
     private readonly Action? _previewCompletion;
+    private readonly Func<ShellStartupStatus>? _shellStatus;
+    private TextBlock? _overlayShortcutStatus;
+    private TextBlock? _mainWindowShortcutStatus;
     internal delegate bool TryUpdateShortcutHandler(GlobalShortcut newShortcut, out string? error);
     private readonly TryUpdateShortcutHandler? _tryUpdateShortcut;
     private readonly TryUpdateShortcutHandler? _tryUpdateMainWindowShortcut;
@@ -131,10 +136,12 @@ internal sealed class SettingsView : UserControl
         Action<GlobalShortcut>? onMainWindowShortcutChanged = null,
         Action? previewStart = null,
         Action? previewCompletion = null,
-        Action<int>? onUiScaleChanged = null)
+        Action<int>? onUiScaleChanged = null,
+        Func<ShellStartupStatus>? shellStatus = null)
     {
         _windowsStartup = windowsStartup ?? throw new ArgumentNullException(nameof(windowsStartup));
         _historyService = history ?? throw new ArgumentNullException(nameof(history));
+        _settingsService = settings ?? throw new ArgumentNullException(nameof(settings));
         _refreshReports = refreshReports ?? throw new ArgumentNullException(nameof(refreshReports));
         _getWindowHandle = getWindowHandle ?? throw new ArgumentNullException(nameof(getWindowHandle));
         _report = report ?? throw new ArgumentNullException(nameof(report));
@@ -145,6 +152,7 @@ internal sealed class SettingsView : UserControl
         _previewStart = previewStart;
         _previewCompletion = previewCompletion;
         _onUiScaleChanged = onUiScaleChanged;
+        _shellStatus = shellStatus;
         _controller = new(settings, refresh, report);
         _colorDebounceTimer = DispatcherQueue.CreateTimer();
         _colorDebounceTimer.Interval = TimeSpan.FromMilliseconds(250);
@@ -390,8 +398,21 @@ internal sealed class SettingsView : UserControl
         // Sub-card C: DATA
         var dataPanel = new StackPanel { Spacing = 0 };
         dataPanel.Children.Add(Row("Import history", "Import focus history from a tab-delimited CSV file.", _importHistoryButton, false));
-        dataPanel.Children.Add(Row("Export history", "Export all focus history to a tab-delimited CSV file.", _exportHistoryButton, true));
+        dataPanel.Children.Add(Row("Export history", "Export all focus history to a tab-delimited CSV file.", _exportHistoryButton, false));
         advancedLayout.Children.Add(SubCard("DATA", dataPanel));
+
+        // Sub-card D: REPAIR (fix #3 — the repair screen)
+        var repairPanel = new StackPanel { Spacing = 0 };
+        repairPanel.Children.Add(Row("Restore default settings",
+            "Backs up the database first, then returns every setting to its default value. Sessions and history are not touched.",
+            _restoreDefaultsButton, true));
+        advancedLayout.Children.Add(SubCard("REPAIR", repairPanel));
+        RegisterScaleAction(factor =>
+        {
+            _restoreDefaultsButton.FontSize = Math.Round(12 * factor);
+            _restoreDefaultsButton.Height = Math.Round(32 * factor);
+            _restoreDefaultsButton.Padding = new Thickness(Math.Round(12 * factor), Math.Round(6 * factor), Math.Round(12 * factor), Math.Round(6 * factor));
+        });
 
         _fields.Children.Add(BuildCollapsibleSection(
             "ADVANCED",
@@ -643,6 +664,33 @@ internal sealed class SettingsView : UserControl
 
         _importHistoryButton.Click += OnImportHistoryClicked;
         _exportHistoryButton.Click += OnExportHistoryClicked;
+        _restoreDefaultsButton.Click += async (_, _) =>
+        {
+            if (_applying) return;
+            try
+            {
+                var confirm = new ContentDialog
+                {
+                    Title = "Restore default settings?",
+                    Content = "A backup of the current database is created first, then every setting returns to its default value. Sessions and history are not touched.",
+                    PrimaryButtonText = "Back up & restore",
+                    CloseButtonText = "Cancel",
+                    DefaultButton = ContentDialogButton.Primary,
+                    XamlRoot = this.XamlRoot
+                };
+                if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+                string? backup = await _settingsService.RestoreDefaultsWithBackupAsync();
+                await refresh();
+                await OpenAsync();
+                _status.Text = backup is null
+                    ? "Defaults restored (a database backup could not be created)."
+                    : $"Defaults restored. Database backup: {backup}";
+            }
+            catch (Exception exception)
+            {
+                _report(exception);
+            }
+        };
 
         WireDuration(_workMinutes, _workSeconds, true);
         WireDuration(_breakMinutes, _breakSeconds, false);
@@ -667,12 +715,45 @@ internal sealed class SettingsView : UserControl
         ApplyUiScale(UiScaleLevels.DefaultPercent);
     }
 
+    /// <summary>Fix #4: surface the live registration state of both global shortcuts.</summary>
+    private void RefreshShortcutStatuses()
+    {
+        if (_overlayShortcutStatus is null || _mainWindowShortcutStatus is null) return;
+        ShellStartupStatus? status = _shellStatus?.Invoke();
+        if (status is null)
+        {
+            _overlayShortcutStatus.Visibility = Visibility.Collapsed;
+            _mainWindowShortcutStatus.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        SetShortcutStatus(_overlayShortcutStatus, status.OverlayHotkeyRegistered, status.TrayAdded);
+        SetShortcutStatus(_mainWindowShortcutStatus, status.MainWindowHotkeyRegistered, status.TrayAdded);
+    }
+
+    private static void SetShortcutStatus(TextBlock block, bool registered, bool trayAdded)
+    {
+        block.Text = registered
+            ? "✓ Registered"
+            : trayAdded
+                ? "⚠ Not registered — already in use by another app"
+                : "⚠ Not registered — the tray icon is unavailable";
+        block.Foreground = registered
+            ? Presentation.ThemeBrush("FkSecondary", block)
+            : Presentation.ThemeBrush("FkStatusStopped", block);
+        block.Visibility = Visibility.Visible;
+    }
+
     internal async Task OpenAsync()
     {
         await FlushPendingColorSaveAsync();
         await _controller.LoadAsync();
         RefreshStartupToggle();
+        RefreshShortcutStatuses();
     }
+
+    internal void ApplyDurations(FocusKey.Foundation.Sessions.SessionDurations durations) =>
+        _controller.ObserveDurations(durations);
 
     private void UpdateSoundControlsInteractiveState(bool masterOn)
     {
@@ -1140,6 +1221,7 @@ internal sealed class SettingsView : UserControl
     {
         _refreshWorkSwatches?.Invoke();
         _refreshBreakSwatches?.Invoke();
+        RefreshShortcutStatuses();
         _shortcutText.Foreground = Presentation.ThemeBrush("FkSecondary", this);
         _resetShortcutButton.Background = Presentation.ThemeBrush("FkSurface2", this);
         _resetShortcutButton.BorderBrush = Presentation.ThemeBrush("CardStrokeColorDefaultBrush", this);
@@ -1200,6 +1282,18 @@ internal sealed class SettingsView : UserControl
         _shortcutError.HorizontalAlignment = HorizontalAlignment.Right;
         AutomationProperties.SetLiveSetting(_shortcutError, AutomationLiveSetting.Polite);
         root.Children.Add(_shortcutError);
+
+        // Fix #4: live registration status — the user must see whether the shortcut is actually
+        // registered instead of discovering it silently.
+        _overlayShortcutStatus = new TextBlock
+        {
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Visibility = Visibility.Collapsed,
+            Foreground = Presentation.ThemeBrush("FkSecondary", this)
+        };
+        root.Children.Add(_overlayShortcutStatus);
 
         _shortcutButton.Click += (_, _) =>
         {
@@ -1347,6 +1441,7 @@ internal sealed class SettingsView : UserControl
                 _shortcutError.Text = regError ?? "Could not register shortcut.";
                 _shortcutError.Visibility = Visibility.Visible;
             }
+            RefreshShortcutStatuses();
         }
         finally
         {
@@ -1397,6 +1492,16 @@ internal sealed class SettingsView : UserControl
         _mainWindowShortcutError.HorizontalAlignment = HorizontalAlignment.Right;
         AutomationProperties.SetLiveSetting(_mainWindowShortcutError, AutomationLiveSetting.Polite);
         root.Children.Add(_mainWindowShortcutError);
+
+        _mainWindowShortcutStatus = new TextBlock
+        {
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Visibility = Visibility.Collapsed,
+            Foreground = Presentation.ThemeBrush("FkSecondary", this)
+        };
+        root.Children.Add(_mainWindowShortcutStatus);
 
         _mainWindowShortcutButton.Click += (_, _) =>
         {
@@ -1544,6 +1649,7 @@ internal sealed class SettingsView : UserControl
                 _mainWindowShortcutError.Text = regError ?? "Could not register shortcut.";
                 _mainWindowShortcutError.Visibility = Visibility.Visible;
             }
+            RefreshShortcutStatuses();
         }
         finally
         {

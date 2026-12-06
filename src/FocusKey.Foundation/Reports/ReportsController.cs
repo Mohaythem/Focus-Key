@@ -69,7 +69,12 @@ public sealed class ReportsController(Func<ReportPeriod, DateOnly, CancellationT
         }
         catch (ArgumentOutOfRangeException) { return Task.CompletedTask; }
         if (next < ReportRange.MinimumDate || next > ReportRange.MaximumDate) return Task.CompletedTask;
-        if (direction > 0 && Period == ReportPeriod.Yearly && next.Year > currentDate().Year) return Task.CompletedTask;
+        // Fix #10: never navigate into a period that starts after today (an all-future period) —
+        // for every period, not just yearly. Backward navigation is always allowed.
+        if (direction > 0 && ReportRange.For(Period, next).Start > currentDate())
+        {
+            return Task.CompletedTask;
+        }
         return SelectAsync(Period, next);
     }
     public async Task RefreshAsync()

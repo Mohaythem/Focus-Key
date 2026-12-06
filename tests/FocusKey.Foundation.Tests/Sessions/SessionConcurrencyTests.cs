@@ -111,5 +111,7 @@ public sealed class SessionConcurrencyTests
         public Task<bool> TryUpdateAsync(SessionRecord expected, SessionRecord replacement, CancellationToken cancellationToken = default) => inner.TryUpdateAsync(expected, replacement, cancellationToken);
         public Task<SessionRecord?> GetAsync(SessionId id, CancellationToken cancellationToken = default) => inner.GetAsync(id, cancellationToken);
         public Task<IReadOnlyList<SessionRecord>> GetStartedBetweenAsync(DateTimeOffset fromInclusive, DateTimeOffset toExclusive, CancellationToken cancellationToken = default) => inner.GetStartedBetweenAsync(fromInclusive, toExclusive, cancellationToken);
+        public Task<IReadOnlyList<SessionRecord>> GetEndedBetweenAsync(DateTimeOffset fromInclusive, DateTimeOffset toInclusive, CancellationToken cancellationToken = default) => inner.GetEndedBetweenAsync(fromInclusive, toInclusive, cancellationToken);
+        public long DataVersion => inner.DataVersion;
     }
 }

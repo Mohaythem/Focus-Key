@@ -57,9 +57,6 @@ public sealed class SoundPlayerService : ISoundPlayer
     /// <summary>Plays manual stop sound cue once (session_action.wav).</summary>
     public void PlayStop() => PlaySessionAction();
 
-    /// <summary>Alias for PlayStop (session_action.wav) for backward compatibility.</summary>
-    public void PlayCompletionBell() => PlaySessionAction();
-
     /// <summary>Plays completion_bell.wav ONCE ONLY if master and completion sound settings are enabled (on natural timer completion).</summary>
     public void PlayNaturalCompletionBell()
     {

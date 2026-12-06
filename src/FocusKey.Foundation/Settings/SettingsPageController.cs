@@ -33,6 +33,14 @@ public sealed class SettingsPageController(SettingsService settings, Func<Task> 
     public event Action<ApplicationSettings>? Loaded;
     public event Action<SettingsField, ApplicationSettings>? Settled;
 
+    public void ObserveDurations(Sessions.SessionDurations durations)
+    {
+        if (Saved is null) return;
+        Saved = Saved with { WorkDuration = durations.Work, BreakDuration = durations.Break };
+        Settled?.Invoke(SettingsField.WorkDuration, Saved);
+        Settled?.Invoke(SettingsField.BreakDuration, Saved);
+    }
+
     public async Task LoadAsync()
     {
         if (IsLoading) return;
@@ -214,6 +222,11 @@ public sealed class SettingsPageController(SettingsService settings, Func<Task> 
         if (!long.TryParse(NormalizeDigits(minutes), NumberStyles.None, CultureInfo.InvariantCulture, out long m) ||
             !int.TryParse(NormalizeDigits(seconds), NumberStyles.None, CultureInfo.InvariantCulture, out int s) || s > 59)
             throw new ArgumentException("Enter whole minutes and seconds between 0 and 59.");
-        return TimeSpan.FromTicks(checked(checked(m * 60 + s) * TimeSpan.TicksPerSecond));
+        long totalSeconds = checked(m * 60 + s);
+        // Fix #8: the editor enforces the same 24-hour cap as the quick controls. Persisted values
+        // above the cap stay grandfathered until they are edited.
+        if (totalSeconds > (long)TimeSpan.FromHours(24).TotalSeconds)
+            throw new ArgumentException("Sessions are limited to 24 hours (1440 minutes).");
+        return TimeSpan.FromTicks(checked(totalSeconds * TimeSpan.TicksPerSecond));
     }
 }

@@ -47,14 +47,14 @@ public sealed class ReportsControllerTests
     public async Task NavigationSelectMoveCurrentAndInvalidDirectionAreDeterministic()
     {
         var calls = new List<(ReportPeriod Period, DateOnly Date)>();
-        using var controller = New((period, date, _) => { calls.Add((period, date)); return Task.FromResult(Empty(period)); });
+        using var controller = New((period, date, _) => { calls.Add((period, date)); return Task.FromResult(Empty(period)); }, currentDate: new DateOnly(2026, 9, 10));
         await controller.OpenAsync();
         await controller.SelectAsync(ReportPeriod.Weekly, new DateOnly(2026, 9, 2));
         await controller.MoveAsync(1); Assert.Equal(new DateOnly(2026, 9, 9), controller.Date);
         await controller.SelectAsync(ReportPeriod.Monthly, new DateOnly(2026, 9, 15));
         await controller.MoveAsync(-1); Assert.Equal(new DateOnly(2026, 8, 15), controller.Date);
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => controller.MoveAsync(0));
-        await controller.CurrentAsync(); Assert.Equal(new DateOnly(2026, 9, 2), controller.Date);
+        await controller.CurrentAsync(); Assert.Equal(new DateOnly(2026, 9, 10), controller.Date);
         Assert.Equal(6, calls.Count);
     }
 
@@ -180,6 +180,40 @@ public sealed class ReportsControllerTests
         Assert.Null(controller.Snapshot); Assert.Equal(1, reads); Assert.Equal(0, changed);
     }
 
+    [Fact]
+    public async Task NextIsBlockedWhenTheTargetPeriodStartsAfterToday()
+    {
+        var today = new DateOnly(2026, 9, 2);
+        using var controller = new ReportsController((_, _, _) => Task.FromResult(Empty()), () => today, _ => { });
+        await controller.OpenAsync();
+
+        // Weekly anchored on today: the next rolling week (Sep 3..Sep 9) is entirely future.
+        await controller.MoveAsync(1);
+        Assert.Equal(today, controller.Date);
+
+        // Monthly: the next month starts after today too.
+        await controller.SelectPeriodAsync(ReportPeriod.Monthly);
+        await controller.MoveAsync(1);
+        Assert.Equal(today, controller.Date);
+
+        // Backward navigation is never blocked (lands on the same day of the previous month).
+        await controller.MoveAsync(-1);
+        Assert.Equal(new DateOnly(2026, 8, 2), controller.Date);
+    }
+
+    [Fact]
+    public async Task NextFromAPastPeriod_StillMovesForwardWithinPastDays()
+    {
+        var today = new DateOnly(2026, 9, 2);
+        using var controller = new ReportsController((_, _, _) => Task.FromResult(Empty()), () => today, _ => { });
+        await controller.OpenAsync();
+        await controller.SelectAsync(ReportPeriod.Weekly, new DateOnly(2026, 8, 20));
+
+        // The next week (Aug 14..Aug 27) starts before today, so it is reachable.
+        await controller.MoveAsync(1);
+        Assert.Equal(new DateOnly(2026, 8, 27), controller.Date);
+    }
+
     [Theory]
     [InlineData(ReportPeriod.Weekly)]
     [InlineData(ReportPeriod.Monthly)]
@@ -254,8 +288,8 @@ public sealed class ReportsControllerTests
         Assert.Equal(new DateOnly(2026, 8, 12), controller.Date);
     }
 
-    private static ReportsController New(Func<ReportPeriod, DateOnly, CancellationToken, Task<ReportsSnapshot>> read, Action<Exception>? report = null) =>
-        new(read, () => new DateOnly(2026, 9, 2), report ?? (_ => { }));
+    private static ReportsController New(Func<ReportPeriod, DateOnly, CancellationToken, Task<ReportsSnapshot>> read, Action<Exception>? report = null, DateOnly? currentDate = null) =>
+        new(read, () => currentDate ?? new DateOnly(2026, 9, 2), report ?? (_ => { }));
 
     private static ReportsSnapshot Empty(ReportPeriod period = ReportPeriod.Weekly) =>
         new(period, ReportRange.For(period, new DateOnly(2026, 9, 2)), TimeZoneInfo.Utc,

@@ -40,7 +40,9 @@ internal static class FoundationBootstrap
             var repository = new SqliteSessionRepository(connections);
             var historicalRepo = new FocusKey.Foundation.History.SqliteHistoricalFocusRepository(connections);
             var historyService = new FocusKey.Foundation.History.HistoricalFocusService(historicalRepo, repository);
-            var settings = new SettingsService(new SqliteSettingsRepository(connections));
+            var settings = new SettingsService(
+                new SqliteSettingsRepository(connections),
+                () => SettingsDatabaseBackup.CreateSnapshot(connections));
             var durationProvider = new SettingsSessionDurationProvider(settings);
             var sessions = new SessionCoordinator(repository, durationProvider: durationProvider);
             SessionRecoveryResult recovery = await sessions.InitializeAsync(cancellationToken).ConfigureAwait(false);

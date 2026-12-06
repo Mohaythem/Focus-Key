@@ -85,7 +85,8 @@ internal static partial class FatalError
         }
     }
 
-    private static void ShowMessage(string caption, string text)
+    /// <summary>Window-less error notice (used when no XAML window exists to host a dialog).</summary>
+    internal static void ShowMessage(string caption, string text)
     {
         try
         {

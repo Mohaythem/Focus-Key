@@ -11,17 +11,20 @@ public sealed class TodayServiceTests
     [InlineData(-7)]
     [InlineData(14)]
     [InlineData(-12)]
-    public async Task UsesLocalStartDateAndHalfOpenMidnightBoundaries(int offsetHours)
+    public async Task UsesHalfOpenMidnightBoundariesWhenAttributingCredit(int offsetHours)
     {
         using var store = new SessionStore();
         var zone = FixedZone(offsetHours);
         var midnight = new DateTimeOffset(2026, 9, 2, 0, 0, 0, TimeSpan.FromHours(offsetHours)).ToUniversalTime();
-        var before = Completed(midnight.AddTicks(-1));
+        // Ends exactly at midnight -> every credited second belongs to Sep 1; starts exactly at
+        // midnight -> every credited second belongs to Sep 2. Half-open boundaries hold under day
+        // attribution: no session bleeds across a boundary it does not actually span.
+        var before = Completed(midnight.AddMinutes(-1), minutes: 1);
         var first = Completed(midnight);
-        var last = Completed(midnight.AddDays(1).AddTicks(-1));
+        var last = Completed(midnight.AddDays(1).AddMinutes(-1), minutes: 1);
         var after = Completed(midnight.AddDays(1));
         foreach (var row in new[] { before, first, last, after }) await store.Repository.AddAsync(row);
-        var service = new TodayService(store.Repository, new ManualTimeProvider(midnight.AddHours(12)), () => zone);
+        var service = new TodayService(store.Repository, new ManualTimeProvider(midnight.AddDays(1).AddTicks(-1)), () => zone);
         var today = await service.ReadAsync();
         Assert.Equal(new DateOnly(2026, 9, 2), today.Date);
         Assert.Equal(new[] { first.Id, last.Id }, today.Sessions.Select(s => s.Id));
@@ -108,7 +111,7 @@ public sealed class TodayServiceTests
             await store.Repository.AddAsync(row);
             if (instant >= start && instant < end) expected.Add(row.Id);
         }
-        var today = await new TodayService(store.Repository, new ManualTimeProvider(start.AddHours(12)), () => zone).ReadAsync();
+        var today = await new TodayService(store.Repository, new ManualTimeProvider(end.AddTicks(-1)), () => zone).ReadAsync();
         Assert.Equal(expected, today.Sessions.Select(s => s.Id));
         Assert.Equal(end, today.NextDayAt);
     }

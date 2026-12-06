@@ -58,11 +58,15 @@ public static class StreakCalculator
         {
             if (session.Type == SessionType.Work && session.Status == SessionStatus.Completed)
             {
-                var local = TimeZoneInfo.ConvertTime(session.StartedAt, zone);
-                var localDay = DateOnly.FromDateTime(local.DateTime);
-                if (localDay <= today)
+                // A midnight-crossing session credits every local day its wall-clock overlap
+                // touched, so each day with attributed Work time qualifies — previously only the
+                // local start day did.
+                foreach (var (day, ticks) in SessionDayAttribution.DistributeTicks(session, zone))
                 {
-                    qualifyingDays.Add(localDay);
+                    if (ticks > 0 && day <= today)
+                    {
+                        qualifyingDays.Add(day);
+                    }
                 }
             }
         }

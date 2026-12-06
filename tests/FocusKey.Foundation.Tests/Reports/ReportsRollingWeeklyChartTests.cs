@@ -179,25 +179,28 @@ public sealed class ReportsRollingWeeklyChartTests
     [Fact]
     public async Task ReportsController_MoveAsync_WeeklyStepsByExactly7Days()
     {
+        // "Today" is pinned one week ahead of the anchor so the second forward step lands inside
+        // past days; from the current week a forward step is blocked by fix #10 (all-future).
         var anchor = new DateOnly(2026, 9, 12);
         using var controller = new ReportsController(
             (period, date, _) => Task.FromResult(new ReportsSnapshot(period, ReportRange.For(period, date), TimeZoneInfo.Utc,
                 DateTimeOffset.UtcNow, new ReportTotals(0, 0, 0, 0, 0, 0, 0, 0, TimeSpan.Zero, TimeSpan.Zero), [], [],
                 ReportRange.For(ReportPeriod.Weekly, date), TimeSpan.Zero, TimeSpan.Zero)),
-            () => anchor, _ => { });
+            () => new DateOnly(2026, 9, 19), _ => { });
 
         await controller.OpenAsync();
-        Assert.Equal(anchor, controller.Date);
+        Assert.Equal(new DateOnly(2026, 9, 19), controller.Date);
 
         // Step back by 1 week (-7 days)
         await controller.MoveAsync(-1);
-        Assert.Equal(new DateOnly(2026, 9, 5), controller.Date);
+        Assert.Equal(new DateOnly(2026, 9, 12), controller.Date);
 
         // Step forward by 1 week (+7 days)
         await controller.MoveAsync(1);
-        Assert.Equal(anchor, controller.Date);
+        Assert.Equal(new DateOnly(2026, 9, 19), controller.Date);
 
-        // Step forward again (+7 days)
+        // Step back again, then forward: each step is exactly 7 days.
+        await controller.MoveAsync(-1);
         await controller.MoveAsync(1);
         Assert.Equal(new DateOnly(2026, 9, 19), controller.Date);
     }

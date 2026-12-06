@@ -126,7 +126,11 @@ public sealed class MiniTimerControllerTests
     [Theory]
     [InlineData(0, "00:00")]
     [InlineData(0.1, "00:01")]
-    [InlineData(3601, "60:01")]
+    [InlineData(3599, "59:59")]
+    [InlineData(3600, "1:00:00")]
+    [InlineData(3601, "1:00:01")]
+    [InlineData(3660, "1:01:00")]
+    [InlineData(7200, "2:00:00")]
     [InlineData(-1, "00:00")]
     public void CountdownFormatting(double seconds, string expected) =>
         Assert.Equal(expected, MiniTimerController.Format(TimeSpan.FromSeconds(seconds)));

@@ -51,6 +51,15 @@ public sealed class SessionCoordinator
     public Task<SessionSnapshot?> GetActiveAsync(CancellationToken cancellationToken = default) =>
         UseEngineAsync(_engine.GetActiveAsync, cancellationToken);
 
+    public Task<SessionRecord> StartAsync(SessionType type, TimeSpan duration, CancellationToken cancellationToken = default) =>
+        UseEngineAsync(token => _engine.StartAsync(type, duration, token), cancellationToken);
+
+    public Task<bool> CheckpointAsync(CancellationToken cancellationToken = default) =>
+        UseEngineAsync(_engine.CheckpointAsync, cancellationToken);
+
+    public Task<bool> AdjustDurationAsync(SessionId expectedId, int direction, CancellationToken cancellationToken = default) =>
+        UseEngineAsync(token => _engine.AdjustDurationAsync(expectedId, direction, token), cancellationToken);
+
     public Task<SessionDurations> GetDurationsAsync(CancellationToken cancellationToken = default) =>
         UseEngineAsync(_engine.GetDurationsAsync, cancellationToken);
 
@@ -74,6 +83,16 @@ public sealed class SessionCoordinator
 
     public Task<SessionOutcome> CompleteIfDueAsync(CancellationToken cancellationToken = default) =>
         UseEngineAsync(_engine.CompleteIfDueAsync, cancellationToken);
+
+    /// <summary>
+    /// Interrupts a still-Running overdue session at its last durable checkpoint, without the
+    /// completion notification. The resume-path policy (sleep is never credited): an awake machine
+    /// completes a session within one checkpoint interval of the planned end, so a session that is
+    /// still Running past its planned end at resume must have slept through it. Safe to call
+    /// repeatedly; no-op when nothing is Running or the session is Paused.
+    /// </summary>
+    public Task<SessionRecoveryResult> InterruptRunningAtCheckpointAsync(CancellationToken cancellationToken = default) =>
+        UseEngineAsync(_recovery.RecoverStartupAsync, cancellationToken);
 
     /// <summary>
     /// Finishes the current session and closes this coordinator to further normal operations.

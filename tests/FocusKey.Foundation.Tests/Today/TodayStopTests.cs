@@ -49,7 +49,7 @@ public sealed class TodayStopTests
         var started = await completion.StartAsync(SessionType.Work); repository.FailWrites = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() => completion.StopAsync(started.Id));
         Assert.Equal(started, await store.Repository.GetRunningAsync());
-        Assert.Equal(started.PlannedDuration, clock.Timer.LastDueTime);
+        Assert.Equal(CompletionCoordinator.CheckpointInterval, clock.Timer.LastDueTime);
     }
 
     [Fact]
@@ -59,9 +59,17 @@ public sealed class TodayStopTests
         var clock = new CompletionTestTimeProvider(TestSessions.Anchor);
         var sessions = new SessionCoordinator(store.Repository, clock); await sessions.InitializeAsync();
         int notifications = 0;
-        using var completion = new CompletionCoordinator(sessions, _ => { notifications++; return Task.CompletedTask; }, _ => { }, clock);
-        var started = await completion.StartAsync(SessionType.Work); clock.Set(started.PlannedEndAt);
+        var errors = new List<Exception>();
+        using var completion = new CompletionCoordinator(sessions, _ => { notifications++; return Task.CompletedTask; }, e => errors.Add(e), clock);
+        var started = await completion.StartAsync(SessionType.Work);
+        // Model the real 30s checkpoint cadence: the machine stays awake until the planned end, so
+        // the staleness guard sees a fresh leg at the due evaluation.
+        clock.Set(started.PlannedEndAt.AddSeconds(-25));
+        await completion.EvaluateAsync();
+        clock.Set(started.PlannedEndAt);
         await Task.WhenAll(Task.Run(() => completion.StopAsync(started.Id)), Task.Run(completion.EvaluateAsync));
+        var row = await store.Repository.GetAsync(started.Id)!;
+        Assert.True(errors.Count == 0, string.Join("\n", errors.Select(e => e.ToString())));
         Assert.Equal(1, notifications);
         Assert.Equal(SessionStatus.Completed, (await store.Repository.GetAsync(started.Id))!.Status);
     }

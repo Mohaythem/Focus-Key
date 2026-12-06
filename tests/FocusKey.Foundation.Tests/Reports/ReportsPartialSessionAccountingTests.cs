@@ -309,8 +309,8 @@ public sealed class ReportsPartialSessionAccountingTests
         string exportedCsv = await historyService.ExportWebsiteCsvAsync();
 
         // Export format contains: date \t project \t minutes
-        // 20 minutes elapsed
+        // 20 minutes elapsed — native sessions travel under the sentinel project label.
         Assert.Contains("20260910", exportedCsv);
-        Assert.Contains("\t20\r\n", exportedCsv);
+        Assert.Contains($"\"{HistoricalFocusService.NativeProjectSentinel}\"\t20{Environment.NewLine}", exportedCsv);
     }
 }

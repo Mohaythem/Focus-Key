@@ -530,6 +530,77 @@ public sealed class QuickOverlayControllerTests
         Assert.Equal(SessionType.Break, currentBreak.Type);
     }
 
+    [Theory]
+    [InlineData(SessionType.Work)]
+    [InlineData(SessionType.Break)]
+    public async Task PreparedAdjustmentsSurviveRefreshStartWithOverrideAndResetOnReopen(SessionType type)
+    {
+        using var store = new SessionStore();
+        var clock = new ManualTimeProvider(TestSessions.Anchor);
+        var engine = new SessionEngine(store.Repository, clock);
+        var view = new FakeView();
+        using var controller = new QuickOverlayController(() => view, engine.GetActiveAsync,
+            engine.GetDurationsAsync, engine.StartAsync, engine.StopAsync,
+            startDuration: engine.StartAsync);
+        await controller.HandleActivationAsync(ShellActivationKind.Hotkey);
+        controller.Select(type);
+        await controller.AdjustDurationAsync(1);
+        await controller.AdjustDurationAsync(1);
+        var expected = SessionDurations.Default.For(type) + TimeSpan.FromMinutes(10);
+        await controller.RefreshIfVisibleAsync();
+        Assert.Equal(expected, view.LastState.Durations!.For(type));
+        await controller.StartAsync();
+        Assert.Equal(expected, view.LastState.Active!.PlannedDuration);
+        Assert.Equal(SessionDurations.Default, await engine.GetDurationsAsync());
+        await controller.AdjustDurationAsync(1);
+        Assert.Equal(expected, view.LastState.Active!.PlannedDuration);
+        await controller.StopAsync();
+        Assert.Equal(SessionDurations.Default, view.LastState.Durations);
+        await controller.AdjustDurationAsync(1);
+        controller.Dismiss();
+        await controller.HandleActivationAsync(ShellActivationKind.Hotkey);
+        Assert.Equal(SessionDurations.Default, view.LastState.Durations);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CardAdjustmentCannotChangeRunningOrPausedSession(bool paused)
+    {
+        using var store = new SessionStore();
+        var clock = new ManualTimeProvider(TestSessions.Anchor);
+        var engine = new SessionEngine(store.Repository, clock);
+        var started = await engine.StartAsync(SessionType.Work);
+        if (paused) await engine.PauseAsync();
+        var before = await store.Repository.GetAsync(started.Id);
+        var view = new FakeView();
+        using var controller = new QuickOverlayController(() => view, engine.GetActiveAsync,
+            engine.GetDurationsAsync, engine.StartAsync, engine.StopAsync, startDuration: engine.StartAsync);
+        await controller.HandleActivationAsync(ShellActivationKind.Hotkey);
+        await controller.AdjustDurationAsync(SessionType.Work, 1);
+        await controller.AdjustDurationAsync(SessionType.Break, -1);
+        Assert.Equal(before, await store.Repository.GetAsync(started.Id));
+        Assert.Equal(SessionDurations.Default, view.LastState.Durations);
+    }
+
+    [Fact]
+    public async Task CardAdjustmentUsesItsOwnTypeAndSelectsThatCard()
+    {
+        var view = new FakeView();
+        using var store = new SessionStore();
+        var engine = new SessionEngine(store.Repository, new ManualTimeProvider(TestSessions.Anchor));
+        using var controller = new QuickOverlayController(() => view, engine.GetActiveAsync,
+            engine.GetDurationsAsync, engine.StartAsync, engine.StopAsync, startDuration: engine.StartAsync);
+        await controller.HandleActivationAsync(ShellActivationKind.Hotkey);
+        await controller.AdjustDurationAsync(SessionType.Break, 1);
+        Assert.Equal(SessionType.Break, view.LastState.Selected);
+        Assert.Equal(TimeSpan.FromMinutes(15), view.LastState.Durations!.Break);
+        Assert.Equal(TimeSpan.FromMinutes(30), view.LastState.Durations.Work);
+        await controller.StartAsync();
+        Assert.Equal(SessionType.Break, view.LastState.Active!.Type);
+        Assert.Equal(TimeSpan.FromMinutes(15), view.LastState.Active.PlannedDuration);
+    }
+
     private static QuickOverlayController New(FakeView view, Func<IQuickOverlayView>? create = null,
         Func<CancellationToken, Task<SessionSnapshot?>>? getActive = null,
         Func<CancellationToken, Task<SessionDurations>>? getDurations = null,

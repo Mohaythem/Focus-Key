@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Media;
 using FocusKey.Foundation.Sessions;
 using FocusKey.Foundation.Settings;
 using FocusKey.Foundation.Today;
+using FocusKey.Foundation.MiniTimer;
 using FocusKey.Startup;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -32,6 +33,7 @@ public sealed partial class MainWindow : Window
     private SessionColors _colors = SessionColors.From(ApplicationSettings.Default);
     private readonly SettingsService? _settingsService;
     private readonly Action<Exception>? _startupReport;
+    private readonly Func<Task>? _refreshSettings;
     private bool _activityCollapsed = true;
     private bool _isWorkHovered;
     private bool _isBreakHovered;
@@ -219,11 +221,15 @@ public sealed partial class MainWindow : Window
         WindowsShellIntegration shellIntegration,
         Func<SessionId, CancellationToken, Task<SessionOutcome>>? pause = null,
         Func<SessionId, CancellationToken, Task<SessionOutcome>>? @continue = null,
-        FocusKey.Foundation.Sounds.ISoundPlayer? soundPlayer = null)
+        FocusKey.Foundation.Sounds.ISoundPlayer? soundPlayer = null,
+        Func<SessionType, TimeSpan, CancellationToken, Task<SessionRecord>>? startDuration = null,
+        Func<SessionType, int, DurationUnit, CancellationToken, Task<SessionDurations>>? adjustDefaults = null,
+        Func<ShellStartupStatus>? shellStatus = null)
     {
         InitializeComponent();
         _settingsService = startup.Settings;
         _startupReport = report;
+        _refreshSettings = refreshSettings;
         _reports = new ReportsView(startup.Reports, report);
         ReportsHost.Content = _reports;
         _settings = new SettingsView(
@@ -247,7 +253,8 @@ public sealed partial class MainWindow : Window
             },
             () => soundPlayer?.PreviewStartTick(),
             () => soundPlayer?.PreviewCompletionBell(),
-            percent => ApplyUiScale(percent, persist: false));
+            percent => ApplyUiScale(percent, persist: false),
+            shellStatus);
         SettingsHost.Content = _settings;
         var hwnd = WindowNative.GetWindowHandle(this);
         startup.Logger.Info($"Main window HWND: {hwnd}.");
@@ -268,7 +275,8 @@ public sealed partial class MainWindow : Window
             UpdatePageWidths();
         };
         PageScrollViewer.SizeChanged += (_, _) => UpdatePageWidths();
-        _today = new TodayController(startup.Today.ReadAsync, start, stop, report, pause, @continue);
+        _today = new TodayController(startup.Today.ReadAsync, start, stop, report, pause, @continue,
+            startup.Today.ReadDateAsync, startDuration: startDuration, adjustDefaults: adjustDefaults);
         _today.Changed += Render;
         _displayTimer = DispatcherQueue.CreateTimer();
         _displayTimer.IsRepeating = false;
@@ -319,10 +327,11 @@ public sealed partial class MainWindow : Window
         await _reports.RefreshAsync();
     });
 
-    internal Task FlushSettingsAsync()
+    internal async Task FlushSettingsAsync()
     {
         _settings.IsEnabled = false;
-        return _settings.FlushAsync();
+        await _today.FlushDurationChangesAsync();
+        await _settings.FlushAsync();
     }
     internal void ResumeSettings() => _settings.IsEnabled = true;
 
@@ -354,6 +363,7 @@ public sealed partial class MainWindow : Window
         _reports.Hide();
         UpdatePageWidths();
         await _today.NavigateAsync(MainPage.Today);
+        await _today.ReturnToTodayAsync();
         FocusTodayContext();
     }
 
@@ -366,6 +376,7 @@ public sealed partial class MainWindow : Window
 
     internal async Task OpenSettingsAsync()
     {
+        await _today.FlushDurationChangesAsync();
         CloseNavDrawer();
         _settings.CommitPendingDurations();
         _reports.Hide();
@@ -379,6 +390,9 @@ public sealed partial class MainWindow : Window
     }
 
     private async void OnRefreshClick(object sender, RoutedEventArgs args) => await _today.RefreshAsync();
+    private async void OnPreviousDayClick(object sender, RoutedEventArgs args) => await _today.MoveDayAsync(-1);
+    private async void OnNextDayClick(object sender, RoutedEventArgs args) => await _today.MoveDayAsync(1);
+    private async void OnReturnTodayClick(object sender, RoutedEventArgs args) => await _today.ReturnToTodayAsync();
 
     private void OnHamburgerClick(object sender, RoutedEventArgs args)
     {
@@ -622,6 +636,13 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var dateFocus = FocusManager.GetFocusedElement(MainSurface.XamlRoot);
+        if ((e.Key == VirtualKey.Enter || e.Key == VirtualKey.Space) &&
+            (ReferenceEquals(focused, DecreaseDurationButton) || ReferenceEquals(focused, IncreaseDurationButton))) return;
+        if (!_today.IsCurrentDay || ReferenceEquals(dateFocus, PreviousDayButton) ||
+            ReferenceEquals(dateFocus, NextDayButton) || ReferenceEquals(dateFocus, ReturnTodayButton) ||
+            ReferenceEquals(dateFocus, RefreshButton)) return;
+
         if (_today.Snapshot?.Active is not { } active)
         {
             switch (e.Key)
@@ -635,6 +656,15 @@ public sealed partial class MainWindow : Window
                     e.Handled = true;
                     SelectIdleType(SessionType.Break);
                     BreakChoiceCard?.Focus(FocusState.Keyboard);
+                    break;
+                case VirtualKey.Up:
+                case VirtualKey.Down:
+                    if (isCtrl || isAlt || isWin) break;
+                    if (!ReferenceEquals(focused, WorkChoiceCard) && !ReferenceEquals(focused, BreakChoiceCard) &&
+                        !ReferenceEquals(focused, StartIdleButton) && !ReferenceEquals(focused, DecreaseDurationButton) &&
+                        !ReferenceEquals(focused, IncreaseDurationButton)) break;
+                    e.Handled = true;
+                    AdjustTodayDuration(_selectedIdleType, e.Key == VirtualKey.Up ? 1 : -1);
                     break;
                 case VirtualKey.Enter:
                 case VirtualKey.Space:
@@ -767,6 +797,17 @@ public sealed partial class MainWindow : Window
     }
 
     private async void OnStartIdleClick(object sender, RoutedEventArgs args) => await _today.StartAsync(_selectedIdleType);
+    private async void AdjustTodayDuration(SessionType type, int direction)
+    {
+        await _today.AdjustDurationAsync(type, direction, DurationUnit.Minutes);
+    }
+    private void OnDecreaseDurationClick(object sender, RoutedEventArgs args) => AdjustTodayDuration(_selectedIdleType, -1);
+    private void OnIncreaseDurationClick(object sender, RoutedEventArgs args) => AdjustTodayDuration(_selectedIdleType, 1);
+    internal void ApplySavedDurations(SessionDurations durations)
+    {
+        _today.ApplySavedDurations(durations);
+        _settings.ApplyDurations(durations);
+    }
     private async void OnPauseClick(object sender, RoutedEventArgs args) => await _today.PauseAsync();
     private async void OnContinueClick(object sender, RoutedEventArgs args) => await _today.ContinueAsync();
     private async void OnStartNewClick(object sender, RoutedEventArgs args) => await _today.StartNewAsync();
@@ -822,6 +863,113 @@ public sealed partial class MainWindow : Window
         finally
         {
             _isShowingCloseDialog = false;
+        }
+    }
+
+    /// <summary>
+    /// Fix #9: a recovered-from runtime error surfaces as a local dialog instead of killing the
+    /// process (the XAML exception is marked handled before this is dispatched).
+    /// </summary>
+    internal async Task ShowRuntimeErrorNoticeAsync(string message)
+    {
+        if (this.Content?.XamlRoot is null) return;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Focus Key recovered from an unexpected error",
+                Content = message + "\n\nIf the app stops behaving correctly, quit it from the tray and start it again.",
+                CloseButtonText = "OK",
+                RequestedTheme = _appearance switch
+                {
+                    Appearance.Dark => ElementTheme.Dark,
+                    Appearance.Light => ElementTheme.Light,
+                    _ => (this.Content as FrameworkElement)?.ActualTheme ?? ElementTheme.Default
+                },
+                XamlRoot = this.Content.XamlRoot
+            };
+            await dialog.ShowAsync();
+        }
+        catch (Exception)
+        {
+            // Dialogs can fail while another is open — the error is already logged.
+        }
+    }
+
+    /// <summary>
+    /// One-time notice after shell parts failed to register at startup (hotkeys taken by another
+    /// app, tray icon unavailable) — telling the user honestly instead of staying silent.
+    /// </summary>
+    internal async Task ShowShellStartupNoticeAsync(string notice)
+    {
+        if (this.Content?.XamlRoot is null) return;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Focus Key could not register everything",
+                Content = notice + "\n\nThe app keeps running; the affected features stay unavailable until the conflict is resolved.",
+                CloseButtonText = "OK",
+                RequestedTheme = _appearance switch
+                {
+                    Appearance.Dark => ElementTheme.Dark,
+                    Appearance.Light => ElementTheme.Light,
+                    _ => (this.Content as FrameworkElement)?.ActualTheme ?? ElementTheme.Default
+                },
+                XamlRoot = this.Content.XamlRoot
+            };
+            await dialog.ShowAsync();
+        }
+        catch (Exception exception)
+        {
+            _startupReport?.Invoke(exception);
+        }
+    }
+
+    /// <summary>
+    /// One-time notice after settings had to be repaired at startup: names the reverted fields,
+    /// points at the database backup, and offers a full restore to defaults (with a fresh backup).
+    /// </summary>
+    internal async Task ShowSettingsRecoveryNoticeAsync(SettingsLoadOutcome recovery)
+    {
+        if (this.Content?.XamlRoot is null) return;
+        try
+        {
+            string fields = string.Join(", ", recovery.RepairedFields);
+            string backupLine = recovery.BackupPath is { } backup
+                ? $"\n\nA backup of the previous database was saved to:\n{backup}"
+                : "\n\nA database backup could not be created; the corrupted values were left unchanged on disk and will be repaired again on the next start.";
+            var dialog = new ContentDialog
+            {
+                Title = "Some settings were invalid and have been reset",
+                Content = $"These settings held invalid values and were reverted to their defaults: {fields}.{backupLine}",
+                PrimaryButtonText = "Restore all defaults",
+                CloseButtonText = "Keep repaired settings",
+                DefaultButton = ContentDialogButton.Close,
+                RequestedTheme = _appearance switch
+                {
+                    Appearance.Dark => ElementTheme.Dark,
+                    Appearance.Light => ElementTheme.Light,
+                    _ => (this.Content as FrameworkElement)?.ActualTheme ?? ElementTheme.Default
+                },
+                XamlRoot = this.Content.XamlRoot
+            };
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result != ContentDialogResult.Primary || _settingsService is null) return;
+
+            await _settingsService.RestoreDefaultsWithBackupAsync();
+            ApplicationSettings defaults = await _settingsService.LoadAsync();
+            ApplySavedDurations(new SessionDurations(defaults.WorkDuration, defaults.BreakDuration));
+            ApplyTimeFormat(defaults.TimeFormat);
+            ApplyUiScale(defaults.UiScalePercent, persist: false);
+            if (_refreshSettings is not null)
+            {
+                await _refreshSettings();
+            }
+        }
+        catch (Exception exception)
+        {
+            _startupReport?.Invoke(exception);
         }
     }
 
@@ -916,6 +1064,9 @@ public sealed partial class MainWindow : Window
                             StartIdleButton.Height = Math.Round(36 * factor);
                             StartIdleButton.MinWidth = Math.Round(130 * factor);
                             StartIdleButton.FontSize = 13.0 * factor;
+                            DecreaseDurationButton.Width = IncreaseDurationButton.Width = Math.Round(36 * factor);
+                            DecreaseDurationButton.Height = IncreaseDurationButton.Height = Math.Round(36 * factor);
+                            DecreaseDurationButton.FontSize = IncreaseDurationButton.FontSize = 18 * factor;
                         }
                         if (PauseButton is not null)
                         {
@@ -1001,10 +1152,10 @@ public sealed partial class MainWindow : Window
         if (isWorkSelected)
         {
             double bgAlpha = _isWorkHovered ? (isDark ? 0.22 : 0.16) : (isDark ? 0.16 : 0.10);
-            double borderAlpha = _isWorkHovered ? (isDark ? 0.85 : 0.70) : (isDark ? 0.70 : 0.55);
+            double borderAlpha = _isWorkHovered ? 0.55 : 0.35;
             WorkChoiceCard.Background = SessionColorBrush.CreateAlpha(_colors.Work, bgAlpha);
             WorkChoiceCard.BorderBrush = SessionColorBrush.CreateAlpha(_colors.Work, borderAlpha);
-            WorkChoiceCard.BorderThickness = new Thickness(1.5);
+            WorkChoiceCard.BorderThickness = new Thickness(1);
             WorkChoiceDot.Fill = SessionColorBrush.Create(_colors.Work);
             WorkChoiceDot.Opacity = 1.0;
             WorkChoiceMode.Foreground = Presentation.ThemeBrush("FkForeground", isDark);
@@ -1028,10 +1179,10 @@ public sealed partial class MainWindow : Window
         if (!isWorkSelected)
         {
             double bgAlpha = _isBreakHovered ? (isDark ? 0.22 : 0.16) : (isDark ? 0.16 : 0.10);
-            double borderAlpha = _isBreakHovered ? (isDark ? 0.85 : 0.70) : (isDark ? 0.70 : 0.55);
+            double borderAlpha = _isBreakHovered ? 0.55 : 0.35;
             BreakChoiceCard.Background = SessionColorBrush.CreateAlpha(_colors.Break, bgAlpha);
             BreakChoiceCard.BorderBrush = SessionColorBrush.CreateAlpha(_colors.Break, borderAlpha);
-            BreakChoiceCard.BorderThickness = new Thickness(1.5);
+            BreakChoiceCard.BorderThickness = new Thickness(1);
             BreakChoiceDot.Fill = SessionColorBrush.Create(_colors.Break);
             BreakChoiceDot.Opacity = 1.0;
             BreakChoiceMode.Foreground = Presentation.ThemeBrush("FkForeground", isDark);
@@ -1061,11 +1212,11 @@ public sealed partial class MainWindow : Window
         AutomationProperties.SetName(StartIdleButton, $"Start {(isWorkSelected ? "Work" : "Break")} session, {startDur}");
 
         // 3. Durations & Subtitles in Idle Hero Body
-        var durations = _today?.Snapshot?.Durations ?? SessionDurations.Default;
+        var durations = _today?.Durations ?? SessionDurations.Default;
         var chosenDuration = isWorkSelected ? durations.Work : durations.Break;
         if (IdleDurationText is not null)
         {
-            IdleDurationText.Text = string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", (int)chosenDuration.TotalMinutes, chosenDuration.Seconds);
+            IdleDurationText.Text = MiniTimerController.Format(chosenDuration);
         }
         if (IdleSubtitleText is not null)
         {
@@ -1109,17 +1260,24 @@ public sealed partial class MainWindow : Window
         RefreshButton.IsEnabled = !_today.IsRefreshing && !_today.IsStopping && !_today.IsStarting;
         ErrorText.Text = _today.Error ?? string.Empty;
         ErrorText.Visibility = _today.Error is null ? Visibility.Collapsed : Visibility.Visible;
+        bool canPrepare = _today.IsCurrentDay && _today.Snapshot is { Active: null } &&
+            !_today.IsRefreshing && !_today.IsStarting && !_today.IsStopping && _today.Error is null;
+        DecreaseDurationButton.IsEnabled = IncreaseDurationButton.IsEnabled = StartIdleButton.IsEnabled = canPrepare;
 
         if (_today.Snapshot is { } snapshot)
         {
+            NextDayButton.IsEnabled = _today.CanGoNext;
+            PreviousDayButton.IsEnabled = _today.Date > DateOnly.MinValue;
+            ReturnTodayButton.IsEnabled = !_today.IsCurrentDay;
+            SessionHeroCard.Visibility = _today.IsCurrentDay ? Visibility.Visible : Visibility.Collapsed;
             DayLabel.Text = snapshot.Date.ToString("dddd, d MMMM yyyy", CultureInfo.InvariantCulture);
             ToolTipService.SetToolTip(DayLabel, snapshot.TimeZone.DisplayName);
 
             // Update duration labels on selector buttons
             if (WorkChoiceDuration is not null)
-                WorkChoiceDuration.Text = Presentation.Duration(snapshot.Durations.Work);
+                WorkChoiceDuration.Text = Presentation.FormatLauncherDuration(_today.Durations.Work);
             if (BreakChoiceDuration is not null)
-                BreakChoiceDuration.Text = Presentation.Duration(snapshot.Durations.Break);
+                BreakChoiceDuration.Text = Presentation.FormatLauncherDuration(_today.Durations.Break);
 
             // Daily Summary 2x2 Metrics
             string focusDurStr = Presentation.Duration(snapshot.WorkTime);
@@ -1159,10 +1317,19 @@ public sealed partial class MainWindow : Window
                 ActivityRows.ItemsSource = snapshot.Sessions.Select(session =>
                 {
                     string started = TodayFormatting.FormatClockTime(session.StartedAt, snapshot.TimeZone, _timeFormat);
-                    string duration = session.ActualDuration is { } actual ? Presentation.Duration(actual) : $"{Presentation.Duration(session.PlannedDuration)} planned";
+                    // Each row shows the time this specific day received from the session, so a
+                    // midnight-crossing session splits its display between the two day views.
+                    string duration = session.IsActive ? $"{Presentation.Duration(session.PlannedDuration)} planned"
+                        : Presentation.Duration(snapshot.DayCredit(session));
                     var row = new Grid { ColumnSpacing = 10, Padding = new Thickness(0, 7, 8, 7) };
                     AutomationProperties.SetName(row, $"{started}, {session.Type} session, {duration}, {session.Status}");
                     AutomationProperties.SetItemType(row, "Activity record");
+                    if (session.Status == SessionStatus.Interrupted)
+                    {
+                        // Fix #6: explain why an interrupted row can show little or no time.
+                        ToolTipService.SetToolTip(row,
+                            "This session was interrupted (the app exited or the machine slept). Progress is saved every 30 seconds, so a kill within the first 30 seconds records no time.");
+                    }
                     foreach (var width in new[] { new GridLength(42), new GridLength(6), new GridLength(1, GridUnitType.Star), GridLength.Auto, new GridLength(72) })
                         row.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
 
@@ -1231,7 +1398,7 @@ public sealed partial class MainWindow : Window
         var active = _today.Snapshot!.Active!;
         var activeSnapshot = SessionSnapshot.For(active, DateTimeOffset.UtcNow);
         var rem = TimeSpan.FromSeconds(Math.Ceiling(activeSnapshot.Remaining.TotalSeconds));
-        string remStr = string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", (int)rem.TotalMinutes, rem.Seconds);
+        string remStr = MiniTimerController.Format(rem);
         string stateStr = active.Status == SessionStatus.Paused ? "paused" : "running";
         string activeNavName = $"Today, {active.Type} session {stateStr}, {remStr} remaining";
         AutomationProperties.SetName(TodayNav, activeNavName);
@@ -1326,7 +1493,7 @@ public sealed partial class MainWindow : Window
             ? Presentation.ThemeBrush("FkSecondary", isDark)
             : SessionColorBrush.Create(color);
 
-        string remFormatted = string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", (int)remaining.TotalMinutes, remaining.Seconds);
+        string remFormatted = MiniTimerController.Format(remaining);
         RunningText.Text = remFormatted;
         AutomationProperties.SetName(RunningText, $"{active.Type} session, {remFormatted} remaining, {(isPaused ? "Paused" : "Running")}");
 
@@ -1334,6 +1501,11 @@ public sealed partial class MainWindow : Window
         RunningHint.Foreground = isPaused
             ? Presentation.ThemeBrush("FkSecondary", isDark)
             : SessionColorBrush.Create(color);
+
+        // Fix #6: make the checkpoint policy discoverable — progress is durable every 30 seconds.
+        string checkpointTip = "Progress is saved every 30 seconds. Killing the app within the first 30 seconds of a session records no time.";
+        ToolTipService.SetToolTip(RunningHint, checkpointTip);
+        ToolTipService.SetToolTip(SessionProgress, checkpointTip);
 
         double totalSecs = active.PlannedDuration.TotalSeconds;
         double remSecs = Math.Max(0, remaining.TotalSeconds);
@@ -1376,21 +1548,36 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnDisplayTick(DispatcherQueueTimer sender, object args)
+    private async void OnDisplayTick(DispatcherQueueTimer sender, object args)
     {
         if (!_visible) return;
+        if (_today.Snapshot is { } day &&
+            DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(day.ObservedAt, TimeZoneInfo.Local).DateTime) != DateOnly.FromDateTime(DateTime.Now))
+        {
+            await _today.RefreshAsync();
+            return;
+        }
         if (_today.Snapshot?.Active is not null)
         {
             RenderRunning();
             ScheduleDisplay();
         }
+        else ScheduleDisplay();
     }
 
     private void ScheduleDisplay()
     {
         _displayTimer.Stop();
         if (!_visible) return;
-        if (_today.Snapshot?.Active is not { } active) return;
+        if (_today.Page != MainPage.Today) return;
+        if (_today.Snapshot?.Active is not { Status: SessionStatus.Running } active)
+        {
+            var untilMidnight = TodayService.NextDay(DateOnly.FromDateTime(DateTime.Now), TimeZoneInfo.Local) - DateTimeOffset.UtcNow;
+            _displayTimer.Interval = untilMidnight > TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1)
+                : untilMidnight > TimeSpan.Zero ? untilMidnight : TimeSpan.FromSeconds(1);
+            _displayTimer.Start();
+            return;
+        }
 
         var snapshot = SessionSnapshot.For(active, DateTimeOffset.UtcNow);
         var remaining = snapshot.Remaining;

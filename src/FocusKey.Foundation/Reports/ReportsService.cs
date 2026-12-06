@@ -1,5 +1,6 @@
 using FocusKey.Foundation.History;
 using FocusKey.Foundation.Sessions;
+using FocusKey.Foundation.Today;
 
 namespace FocusKey.Foundation.Reports;
 
@@ -73,6 +74,16 @@ public sealed class ReportsService
     private readonly IHistoricalFocusRepository? _history;
     private readonly TimeProvider _time;
     private readonly Func<TimeZoneInfo> _zone;
+
+    // Fix #7: the streak/earliest-date projection requires a whole-table scan; it is cached per
+    // (session data version, history data version, zone, today) and recomputed only when any of
+    // those changes — period navigation and refreshes reuse it without touching the table.
+    private readonly object _streakCacheGate = new();
+    private (long Sessions, long History, string ZoneId, DateOnly Today)? _streakCacheKey;
+    private (StreakStatistics Streaks, DateOnly? EarliestDate)? _streakCacheValue;
+
+    /// <summary>Diagnostics counter: how many whole-table streak computations have run.</summary>
+    internal long StreakComputationsForTesting { get; private set; }
 
     public ReportsService(
         ISessionRepository repository,
@@ -165,28 +176,75 @@ public sealed class ReportsService
         var records = await _repository.GetStartedBetweenAsync(
             new DateTimeOffset(from.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc)).AddHours(-14),
             new DateTimeOffset(to.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc)).AddHours(14), cancellationToken).ConfigureAwait(false);
-        var localized = records.Select(s => (Session: s, Local: TimeZoneInfo.ConvertTime(s.StartedAt, zone))).ToArray();
+        // Sessions started before the envelope can still credit time to days inside the range
+        // (long sessions crossing midnight repeatedly). Catch them by their end instant.
+        var endedRecords = await _repository.GetEndedBetweenAsync(
+            DayWindowStartUtc(from, zone), DayWindowStartUtc(to, zone), cancellationToken).ConfigureAwait(false);
+        var mergedRecords = new Dictionary<string, SessionRecord>();
+        foreach (var session in records.Concat(endedRecords))
+        {
+            mergedRecords.TryAdd(session.Id.ToText(), session);
+        }
+        var localized = mergedRecords.Values.Select(s => (Session: s, Local: TimeZoneInfo.ConvertTime(s.StartedAt, zone))).ToArray();
         var selected = localized.Where(s => range.Contains(DateOnly.FromDateTime(s.Local.DateTime))).ToArray();
+
+        // Credited time is attributed per local day (midnight splits), not by start-day membership.
+        var creditedByDay = new Dictionary<DateOnly, (long Work, long Break)>();
+        foreach (var entry in localized)
+        {
+            if (entry.Session.Status is SessionStatus.Running or SessionStatus.Paused) continue;
+            foreach (var (day, ticks) in SessionDayAttribution.DistributeTicks(entry.Session, zone))
+            {
+                var current = creditedByDay.TryGetValue(day, out var value) ? value : (Work: 0L, Break: 0L);
+                creditedByDay[day] = entry.Session.Type == SessionType.Work
+                    ? (current.Work + ticks, current.Break)
+                    : (current.Work, current.Break + ticks);
+            }
+        }
+
+        IEnumerable<DateOnly> DaysOf(ReportRange span)
+        {
+            for (var day = span.Start; day < span.End; day = day.AddDays(1))
+            {
+                yield return day;
+            }
+        }
+
+        TimeSpan Credited(ReportRange span, SessionType type) => TimeSpan.FromTicks(DaysOf(span).Sum(day =>
+            creditedByDay.TryGetValue(day, out var value) ? (type == SessionType.Work ? value.Work : value.Break) : 0L));
+
         var totals = ReportTotals.From(selected.Select(s => s.Session));
 
-        // 2. Read imported historical focus
+        // 2. Read imported historical focus. Rows under the native sentinel label mirror the
+        //    sessions table (written back by import round trips); native time is already counted
+        //    from the sessions, so mirrors are excluded to keep totals free of double counting.
         var historyRecords = _history is not null
-            ? await _history.GetBetweenAsync(from, to, cancellationToken).ConfigureAwait(false)
+            ? (await _history.GetBetweenAsync(from, to, cancellationToken).ConfigureAwait(false))
+                .Where(h => h.Project != HistoricalFocusService.NativeProjectSentinel).ToArray()
             : [];
         var rangeHistory = historyRecords.Where(h => range.Contains(h.Date)).ToArray();
         var rangeHistoryDuration = rangeHistory.Aggregate(TimeSpan.Zero, (acc, h) => acc + h.Duration);
 
         // Historical focus adds directly to FocusTime without fabricating native sessions or distorting completion rate
-        totals = totals with { FocusTime = totals.FocusTime + rangeHistoryDuration };
+        totals = totals with
+        {
+            FocusTime = Credited(range, SessionType.Work) + rangeHistoryDuration,
+            BreakTime = Credited(range, SessionType.Break),
+        };
 
         var buckets = new List<ReportBucket>();
         if (period == ReportPeriod.Weekly)
         {
             for (var day = range.Start; day < range.End; day = day.AddDays(1))
             {
-                var nativeBucket = ReportTotals.From(selected.Where(s => DateOnly.FromDateTime(s.Local.DateTime) == day).Select(s => s.Session));
+                var dayCounts = ReportTotals.From(selected.Where(s => DateOnly.FromDateTime(s.Local.DateTime) == day).Select(s => s.Session));
                 var dayHistoryTime = rangeHistory.Where(h => h.Date == day).Aggregate(TimeSpan.Zero, (acc, h) => acc + h.Duration);
-                buckets.Add(new(day.ToString("yyyy-MM-dd"), nativeBucket with { FocusTime = nativeBucket.FocusTime + dayHistoryTime }));
+                var dayCredit = creditedByDay.TryGetValue(day, out var credit) ? credit : (Work: 0L, Break: 0L);
+                buckets.Add(new(day.ToString("yyyy-MM-dd"), dayCounts with
+                {
+                    FocusTime = TimeSpan.FromTicks(dayCredit.Work) + dayHistoryTime,
+                    BreakTime = TimeSpan.FromTicks(dayCredit.Break),
+                }));
             }
         }
         else if (period == ReportPeriod.Monthly)
@@ -206,9 +264,18 @@ public sealed class ReportsService
 
             foreach (var slice in weekRanges)
             {
-                var nativeBucket = ReportTotals.From(selected.Where(s => slice.Contains(DateOnly.FromDateTime(s.Local.DateTime))).Select(s => s.Session));
+                var sliceCounts = ReportTotals.From(selected.Where(s => slice.Contains(DateOnly.FromDateTime(s.Local.DateTime))).Select(s => s.Session));
                 var sliceHistoryTime = rangeHistory.Where(h => slice.Contains(h.Date)).Aggregate(TimeSpan.Zero, (acc, h) => acc + h.Duration);
-                buckets.Add(new($"{slice.Start:yyyy-MM-dd} – {slice.End.AddDays(-1):yyyy-MM-dd}", nativeBucket with { FocusTime = nativeBucket.FocusTime + sliceHistoryTime }));
+                var sliceCredit = DaysOf(slice).Aggregate((0L, 0L), (acc, day) =>
+                {
+                    var credit = creditedByDay.TryGetValue(day, out var value) ? value : (Work: 0L, Break: 0L);
+                    return (acc.Item1 + credit.Work, acc.Item2 + credit.Break);
+                });
+                buckets.Add(new($"{slice.Start:yyyy-MM-dd} – {slice.End.AddDays(-1):yyyy-MM-dd}", sliceCounts with
+                {
+                    FocusTime = TimeSpan.FromTicks(sliceCredit.Item1) + sliceHistoryTime,
+                    BreakTime = TimeSpan.FromTicks(sliceCredit.Item2),
+                }));
             }
         }
         else // Yearly: 12 monthly buckets across the calendar year (Jan through Dec)
@@ -218,9 +285,18 @@ public sealed class ReportsService
                 var monthStart = new DateOnly(range.Start.Year, m, 1);
                 var monthEnd = monthStart.AddMonths(1);
                 var slice = new ReportRange(monthStart, monthEnd);
-                var nativeBucket = ReportTotals.From(selected.Where(s => slice.Contains(DateOnly.FromDateTime(s.Local.DateTime))).Select(s => s.Session));
+                var sliceCounts = ReportTotals.From(selected.Where(s => slice.Contains(DateOnly.FromDateTime(s.Local.DateTime))).Select(s => s.Session));
                 var sliceHistoryTime = rangeHistory.Where(h => slice.Contains(h.Date)).Aggregate(TimeSpan.Zero, (acc, h) => acc + h.Duration);
-                buckets.Add(new(monthStart.ToString("yyyy-MM"), nativeBucket with { FocusTime = nativeBucket.FocusTime + sliceHistoryTime }));
+                var sliceCredit = DaysOf(slice).Aggregate((0L, 0L), (acc, day) =>
+                {
+                    var credit = creditedByDay.TryGetValue(day, out var value) ? value : (Work: 0L, Break: 0L);
+                    return (acc.Item1 + credit.Work, acc.Item2 + credit.Break);
+                });
+                buckets.Add(new(monthStart.ToString("yyyy-MM"), sliceCounts with
+                {
+                    FocusTime = TimeSpan.FromTicks(sliceCredit.Item1) + sliceHistoryTime,
+                    BreakTime = TimeSpan.FromTicks(sliceCredit.Item2),
+                }));
             }
         }
 
@@ -230,34 +306,74 @@ public sealed class ReportsService
 
         TimeSpan RangeTime(ReportRange span)
         {
-            var native = ReportTotals.From(localized.Where(s => span.Contains(DateOnly.FromDateTime(s.Local.DateTime))).Select(s => s.Session)).FocusTime;
+            var credited = DaysOf(span).Aggregate((0L, 0L), (acc, day) =>
+            {
+                var credit = creditedByDay.TryGetValue(day, out var value) ? value : (Work: 0L, Break: 0L);
+                return (acc.Item1 + credit.Work, acc.Item2 + credit.Break);
+            });
             var hist = historyRecords.Where(h => span.Contains(h.Date)).Aggregate(TimeSpan.Zero, (acc, h) => acc + h.Duration);
-            return native + hist;
+            return TimeSpan.FromTicks(credited.Item1) + hist;
         }
 
         TimeSpan weekFocus = RangeTime(week);
         TimeSpan previousWeekFocus = RangeTime(previous);
         TimeSpan previousPeriodFocus = period == ReportPeriod.Weekly ? previousWeekFocus : RangeTime(prevPeriodRange);
 
-        // 3. Streak statistics & Year eligibility across native sessions and imported focus days (hours > 0)
+        // 3. Streak statistics & Year eligibility across native sessions and imported focus days —
+        //    computed from a cached whole-table projection (fix #7).
+        var (streaks, earliestDate) = await GetStreakProjectionAsync(zone, cancellationToken).ConfigureAwait(false);
+
+        bool isYearEligible = IsYearEligible(earliestDate, CurrentDate());
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return new(period, range, zone, now, totals, buckets.AsReadOnly(), Array.AsReadOnly(leading),
+            week, weekFocus, previousWeekFocus, streaks, previousPeriodFocus, isYearEligible, earliestDate);
+    }
+
+    /// <summary>The UTC instant at which the local <paramref name="day"/> begins.</summary>
+    private static DateTimeOffset DayWindowStartUtc(DateOnly day, TimeZoneInfo zone) =>
+        day == DateOnly.MinValue
+            ? DateTimeOffset.MinValue
+            : TodayService.NextDay(day.AddDays(-1), zone);
+
+    /// <summary>
+    /// The cached whole-table projection behind streaks and year eligibility: qualifying streak
+    /// days and the earliest recorded date across native sessions and imported focus. Recomputed
+    /// only when session data, history data, the zone, or the local day changes.
+    /// </summary>
+    private async Task<(StreakStatistics Streaks, DateOnly? EarliestDate)> GetStreakProjectionAsync(
+        TimeZoneInfo zone, CancellationToken cancellationToken)
+    {
+        long sessionVersion = _repository.DataVersion;
+        long historyVersion = _history?.DataVersion ?? 0;
+        DateOnly today = CurrentDate();
+        var key = (sessionVersion, historyVersion, zone.Id, today);
+
+        lock (_streakCacheGate)
+        {
+            if (_streakCacheKey == key && _streakCacheValue is { } cached)
+            {
+                return cached;
+            }
+        }
+
         var allRecords = await _repository.GetStartedBetweenAsync(
             DateTimeOffset.MinValue,
             DateTimeOffset.MaxValue,
             cancellationToken).ConfigureAwait(false);
         var allHistory = _history is not null
-            ? await _history.GetAllAsync(cancellationToken).ConfigureAwait(false)
+            ? (await _history.GetAllAsync(cancellationToken).ConfigureAwait(false))
+                .Where(h => h.Project != HistoricalFocusService.NativeProjectSentinel).ToArray()
             : [];
         var qualifyingDates = allHistory.Where(h => h.Duration > TimeSpan.Zero || h.SourceHours > 0).Select(h => h.Date).Distinct();
-        var streaks = StreakCalculator.Calculate(allRecords, qualifyingDates, CurrentDate(), zone);
+        var streaks = StreakCalculator.Calculate(allRecords, qualifyingDates, today, zone);
 
-        // Derive earliest history date across native sessions and imported historical data
         DateOnly? earliestNative = allRecords.Count > 0
             ? allRecords.Select(s => DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(s.StartedAt, zone).DateTime)).Min()
             : null;
-        DateOnly? earliestHistorical = allHistory.Count > 0
+        DateOnly? earliestHistorical = allHistory.Length > 0
             ? allHistory.Where(h => h.Duration > TimeSpan.Zero || h.SourceHours > 0).Select(h => (DateOnly?)h.Date).Min()
             : null;
-
         DateOnly? earliestDate = (earliestNative, earliestHistorical) switch
         {
             ({ } n, { } h) => n < h ? n : h,
@@ -266,10 +382,14 @@ public sealed class ReportsService
             _ => null
         };
 
-        bool isYearEligible = IsYearEligible(earliestDate, CurrentDate());
+        var projection = (streaks, earliestDate);
+        lock (_streakCacheGate)
+        {
+            _streakCacheKey = key;
+            _streakCacheValue = projection;
+            StreakComputationsForTesting++;
+        }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        return new(period, range, zone, now, totals, buckets.AsReadOnly(), Array.AsReadOnly(leading),
-            week, weekFocus, previousWeekFocus, streaks, previousPeriodFocus, isYearEligible, earliestDate);
+        return projection;
     }
 }

@@ -6,6 +6,9 @@ using FocusKey.Foundation.Settings;
 
 namespace FocusKey.Shell;
 
+/// <summary>What actually came up during shell start, so callers can warn honestly.</summary>
+internal sealed record ShellStartupStatus(bool TrayAdded, bool OverlayHotkeyRegistered, bool MainWindowHotkeyRegistered);
+
 internal sealed class WindowsShellIntegration : IShellIntegration
 {
     private const int OverlayHotkeyId = 0x464B;
@@ -22,7 +25,8 @@ internal sealed class WindowsShellIntegration : IShellIntegration
     private IntPtr _icon;
     private IntPtr _powerRegistration;
     private bool _classRegistered;
-    private bool _trayAdded;
+    private volatile bool _trayAdded;
+    private readonly object _trayGate = new();
     private bool _hotkeyRegistered;
     private bool _mainWindowHotkeyRegistered;
     private bool _started;
@@ -31,6 +35,24 @@ internal sealed class WindowsShellIntegration : IShellIntegration
 
     public GlobalShortcut CurrentShortcut { get; private set; } = GlobalShortcut.Default;
     public GlobalShortcut CurrentMainWindowShortcut { get; private set; } = GlobalShortcut.DefaultMainWindow;
+
+    /// <summary>
+    /// Recorded at the end of a successful Start() from the real registration flags; the all-false
+    /// default applies until Start() succeeds.
+    /// </summary>
+    public ShellStartupStatus LastStartupStatus { get; private set; } = new(false, false, false);
+
+    public bool IsTrayAdded => _trayAdded;
+    public bool IsOverlayHotkeyRegistered => _hotkeyRegistered;
+    public bool IsMainWindowHotkeyRegistered => _mainWindowHotkeyRegistered;
+
+    /// <summary>
+    /// Diagnostic sink for failures that must stay visible without crashing the shell (tray-icon
+    /// add failures, dropped completion notifications). The app wires this to its logger.
+    /// </summary>
+    public Action<string>? DiagnosticSink { get; set; }
+
+    private void Diagnose(string message) => DiagnosticSink?.Invoke(message);
 
     public WindowsShellIntegration(GlobalShortcut? initialShortcut = null, GlobalShortcut? initialMainWindowShortcut = null)
     {
@@ -43,6 +65,13 @@ internal sealed class WindowsShellIntegration : IShellIntegration
     public event Action? ExitRequested;
     public event Action<Exception>? ErrorOccurred;
     public event Action? ClockChangedOrResumed;
+
+    /// <summary>
+    /// Raised only for a power-management resume (PBT_APMRESUMESUSPEND / AUTOMATIC) — distinct
+    /// from a mere clock change, because it is the signal that decides whether an overdue running
+    /// session was asleep through its planned end.
+    /// </summary>
+    public event Action? SystemResumed;
 
     // Use the existing notification-area identity. Windows supplies its standard quiet sound
     // and owns banner styling, dismissal, and user notification suppression settings.
@@ -57,8 +86,23 @@ internal sealed class WindowsShellIntegration : IShellIntegration
         data.hBalloonIcon = _icon;
         if (!NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref data))
         {
-            // Notifications are best-effort. If Explorer fails, do not crash the app.
+            // Notifications are best-effort — never a crash — but the loss must be visible.
+            Diagnose("The completion notification was not shown (the tray balloon failed; the tray icon may be unavailable).");
         }
+    }
+
+    /// <summary>
+    /// Shows an informational tray balloon (e.g. the startup report of shell parts that failed to
+    /// register). Best-effort: silently does nothing when the tray icon is unavailable.
+    /// </summary>
+    public void ShowTrayMessage(string title, string message)
+    {
+        if (!_started || _disposed || !_trayAdded) return;
+        var data = TrayData(NativeMethods.NIF_INFO);
+        data.szInfoTitle = title;
+        data.szInfo = message;
+        data.dwInfoFlags = NativeMethods.NIIF_INFO | NativeMethods.NIIF_RESPECT_QUIET_TIME;
+        NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref data);
     }
 
     public void Start()
@@ -107,6 +151,7 @@ internal sealed class WindowsShellIntegration : IShellIntegration
             }
             AddTrayIcon();
             _started = true;
+            LastStartupStatus = new ShellStartupStatus(_trayAdded, _hotkeyRegistered, _mainWindowHotkeyRegistered);
         }
         catch { Rollback(); throw; }
     }
@@ -116,7 +161,7 @@ internal sealed class WindowsShellIntegration : IShellIntegration
         if (_disposed) return;
         _disposed = true;
         Rollback();
-        ActivationRequested = null; ExitRequested = null; ErrorOccurred = null; ClockChangedOrResumed = null;
+        ActivationRequested = null; ExitRequested = null; ErrorOccurred = null; ClockChangedOrResumed = null; SystemResumed = null;
     }
 
     private void AddTrayIcon()
@@ -124,18 +169,48 @@ internal sealed class WindowsShellIntegration : IShellIntegration
         _icon = NativeMethods.LoadIcon(_instance, (IntPtr)NativeMethods.IDI_APPLICATION);
         if (_icon == IntPtr.Zero) _icon = NativeMethods.LoadIcon(IntPtr.Zero, (IntPtr)NativeMethods.IDI_APPLICATION);
         if (_icon == IntPtr.Zero) return;
-        var data = TrayData(NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP | NativeMethods.NIF_SHOWTIP);
+
+        // Fix #13: one quick attempt on the calling thread; the sleeping retry loop runs on a
+        // background thread so neither startup nor a TaskbarCreated broadcast blocks the UI.
+        if (TryAddTrayIconOnce())
+        {
+            return;
+        }
+
+        Task.Run(RetryTrayInBackground);
+    }
+
+    private bool TryAddTrayIconOnce()
+    {
+        lock (_trayGate)
+        {
+            if (_trayAdded || _disposed || _icon == IntPtr.Zero) return _trayAdded;
+            var data = TrayData(NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP | NativeMethods.NIF_SHOWTIP);
+            if (!NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref data))
+            {
+                return false;
+            }
+
+            _trayAdded = true;
+            data.uTimeoutOrVersion = NativeMethods.NIM_SETVERSION4;
+            NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_SETVERSION, ref data);
+            return true;
+        }
+    }
+
+    private void RetryTrayInBackground()
+    {
         for (int retry = 0; retry < 5; retry++)
         {
-            if (NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref data))
+            if (TryAddTrayIconOnce())
             {
-                _trayAdded = true;
-                data.uTimeoutOrVersion = NativeMethods.NIM_SETVERSION4;
-                NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_SETVERSION, ref data);
                 return;
             }
+
             Thread.Sleep(100);
         }
+
+        Diagnose("The system tray icon could not be added after repeated attempts; completion notifications and tray activation are unavailable.");
     }
 
     private NativeMethods.NOTIFYICONDATA TrayData(uint flags) => new()
@@ -153,13 +228,21 @@ internal sealed class WindowsShellIntegration : IShellIntegration
             if (_disposed) return NativeMethods.DefWindowProc(hwnd, message, wParam, lParam);
             // Broadcasts reach this existing top-level shell window even when all UI is hidden.
             // Re-evaluate UTC deadlines after a clock change or an automatic/user resume.
-            if (message == NativeMethods.WM_TIMECHANGE || (message == NativeMethods.WM_POWERBROADCAST &&
-                wParam.ToInt64() is NativeMethods.PBT_APMRESUMESUSPEND or NativeMethods.PBT_APMRESUMEAUTOMATIC))
+            if (message == NativeMethods.WM_POWERBROADCAST &&
+                wParam.ToInt64() is NativeMethods.PBT_APMRESUMESUSPEND or NativeMethods.PBT_APMRESUMEAUTOMATIC)
+            {
+                // Resume raises SystemResumed ONLY: the app's resume handler awaits the overdue
+                // interrupt before any evaluation, so the completion timer racing the wake-up can
+                // never credit sleep (the freshness rule is enforced inside the evaluation too).
+                SystemResumed?.Invoke();
+                return (IntPtr)1;
+            }
+            if (message == NativeMethods.WM_TIMECHANGE)
             {
                 ClockChangedOrResumed?.Invoke();
-                return message == NativeMethods.WM_POWERBROADCAST ? (IntPtr)1 : IntPtr.Zero;
+                return IntPtr.Zero;
             }
-            if (message == _taskbarCreated && _started) { AddTrayIcon(); return IntPtr.Zero; }
+            if (message == _taskbarCreated && _started) { AddTrayIcon(); return IntPtr.Zero; } // re-adds off the UI thread when the first attempt fails (fix #13)
             if (message == NativeMethods.WM_HOTKEY)
             {
                 long id = wParam.ToInt64();
@@ -345,8 +428,11 @@ internal sealed class WindowsShellIntegration : IShellIntegration
         _mainWindowHotkeyRegistered = false;
         if (_trayAdded && _window != IntPtr.Zero)
         {
-            var data = TrayData(0);
-            NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref data);
+            lock (_trayGate)
+            {
+                var data = TrayData(0);
+                NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref data);
+            }
         }
         _trayAdded = false;
         if (_window != IntPtr.Zero) NativeMethods.DestroyWindow(_window);

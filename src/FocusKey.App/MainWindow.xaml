@@ -186,6 +186,11 @@
        <FontIcon Glyph="&#xE72C;" FontSize="13"/>
       </Button>
      </Grid>
+       <StackPanel Orientation="Horizontal" Spacing="8">
+        <Button x:Name="PreviousDayButton" Content="‹" Click="OnPreviousDayClick" AutomationProperties.Name="Previous day" />
+        <Button x:Name="ReturnTodayButton" Content="Today" Click="OnReturnTodayClick" AutomationProperties.Name="Return to today" />
+        <Button x:Name="NextDayButton" Content="›" Click="OnNextDayClick" AutomationProperties.Name="Next day" />
+       </StackPanel>
      <TextBlock x:Name="ErrorText" Style="{StaticResource FkText}" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
 
      <!-- 2. TWO-COLUMN ADAPTIVE TODAY COMPOSITION -->
@@ -266,6 +271,8 @@
            <StackPanel x:Name="IdleSelectorContainer" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
             <!-- WORK Selection Button -->
             <Button x:Name="WorkChoiceCard" Click="OnWorkCardClick"
+                      FocusVisualPrimaryBrush="{ThemeResource FkSecondary}" FocusVisualPrimaryThickness="1"
+                      FocusVisualSecondaryBrush="Transparent" FocusVisualMargin="0"
                     PointerEntered="OnWorkCardPointerEntered" PointerExited="OnWorkCardPointerExited"
                     Padding="16,7" CornerRadius="{StaticResource FkControlRadius}"
                     BorderThickness="1" AutomationProperties.Name="Select Work Session"
@@ -281,6 +288,8 @@
 
             <!-- BREAK Selection Button -->
             <Button x:Name="BreakChoiceCard" Click="OnBreakCardClick"
+                      FocusVisualPrimaryBrush="{ThemeResource FkSecondary}" FocusVisualPrimaryThickness="1"
+                      FocusVisualSecondaryBrush="Transparent" FocusVisualMargin="0"
                     PointerEntered="OnBreakCardPointerEntered" PointerExited="OnBreakCardPointerExited"
                     Padding="16,7" CornerRadius="{StaticResource FkControlRadius}"
                     BorderThickness="1" AutomationProperties.Name="Select Break Session"
@@ -305,7 +314,17 @@
           </StackPanel>
 
           <!-- Primary Action Button: [ Start ] -->
-          <Button Grid.Row="2" x:Name="StartIdleButton" Content="Start" Click="OnStartIdleClick" HorizontalAlignment="Center" MinWidth="130" Height="36" Padding="28,0" FontSize="13" FontWeight="SemiBold" CornerRadius="{StaticResource FkControlRadius}" AutomationProperties.Name="Start Session" AutomationProperties.AutomationId="StartIdleButton"/>
+           <StackPanel Grid.Row="2" HorizontalAlignment="Center" Spacing="8">
+            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+             <RepeatButton x:Name="DecreaseDurationButton" Content="−" Click="OnDecreaseDurationClick"
+                           Width="36" Height="36" Delay="400" Interval="90" FontSize="18"
+                           AutomationProperties.Name="Decrease selected session duration"/>
+             <Button x:Name="StartIdleButton" Content="Start" Click="OnStartIdleClick" HorizontalAlignment="Center" MinWidth="130" Height="36" Padding="28,0" FontSize="13" FontWeight="SemiBold" CornerRadius="{StaticResource FkControlRadius}" AutomationProperties.Name="Start Session" AutomationProperties.AutomationId="StartIdleButton"/>
+             <RepeatButton x:Name="IncreaseDurationButton" Content="+" Click="OnIncreaseDurationClick"
+                           Width="36" Height="36" Delay="400" Interval="90" FontSize="18"
+                           AutomationProperties.Name="Increase selected session duration"/>
+            </StackPanel>
+           </StackPanel>
          </Grid>
         </Grid>
        </Border>
@@ -376,14 +395,13 @@
           <ColumnDefinition Width="*"/>
           <ColumnDefinition Width="Auto"/>
          </Grid.ColumnDefinitions>
-         <TextBlock Text="TODAY'S ACTIVITY" Style="{StaticResource FkSectionText}" VerticalAlignment="Center"/>
+          <TextBlock Text="DAILY ACTIVITY" Style="{StaticResource FkSectionText}" VerticalAlignment="Center"/>
          <TextBlock Grid.Column="1" x:Name="ActivityCountText" Text="" Style="{StaticResource FkMutedText}" FontSize="11.5" VerticalAlignment="Center"/>
         </Grid>
 
         <!-- Empty State -->
         <StackPanel Grid.Row="1" x:Name="EmptyActivityPanel" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="4" Margin="0,28,0,28">
-         <TextBlock Text="No sessions recorded today" Style="{StaticResource FkText}" FontSize="13" FontWeight="Medium" HorizontalAlignment="Center" TextAlignment="Center"/>
-         <TextBlock Text="Start a focus session to record your activity." Style="{StaticResource FkMutedText}" FontSize="11.5" HorizontalAlignment="Center" TextAlignment="Center"/>
+           <TextBlock Text="No sessions recorded for this day" Style="{StaticResource FkText}" FontSize="13" FontWeight="Medium" HorizontalAlignment="Center" TextAlignment="Center"/>
         </StackPanel>
 
         <!-- Activity Rows Scrollable Container -->
